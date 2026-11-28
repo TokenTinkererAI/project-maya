@@ -8250,6 +8250,87 @@ void attn_multi_fp8(const float* q, const float* r, const float* sink, const uin
                     window, scratch, out, s);
 }
 
+
+// (IK2_HEADQ: the LM head's GEMV - a 201,024-row Q5_K matrix, 6.82 ms a token in mv_blocks_kernel<8,2> - four rows in
+//  flight a warp, every lane live.  The lane's values are row_dot's Q5_K branch's own (value lane + 32 half + 64 j64
+//  of each 256-value block, the is-scale/mins pair 2 j64 + half, the 5th bit qh's bit is), so the load pattern stays
+//  the coalesced one and the arithmetic the same expressions; what changes is that a warp interleaves FOUR rows' 72
+//  dependent load-decodes (the kernel is latency-bound: 3 blocks an SM, 24 of 64 warps, ~0.24 instructions a
+//  lane-cycle) and that one shared x value serves ROWS rows.  Measured at ROWS = 2: 4.44 ms a token (from 6.82),
+//  REG 62 / STACK 0, 4 blocks an SM; and the head's logits the canonical gate's to the bit - the identical score
+//  payload and greedy stream - because each row's fp32 adds keep their values and order, only the rows interleave.)
+template <int WARPS, int ROWS>
+__global__ __launch_bounds__(WARPS * 32, 3) void mv_blocks_q5k_head_kernel(const uint8_t* __restrict__ W, int N, int K,
+                                                                          size_t rb, const float* __restrict__ x,
+                                                                          float* __restrict__ y) {
+    extern __shared__ float xs[];
+    load_xs_f32(x, K, xs);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = K / 256;
+    const int r0 = (blockIdx.x * WARPS + warp) * ROWS;
+    if (r0 >= N) return;
+    const uint8_t* w[ROWS];
+    float acc[ROWS];
+#pragma unroll
+    for (int rr = 0; rr < ROWS; ++rr) {
+        const int row = r0 + rr;
+        w[rr] = W + (size_t) (row < N ? row : N - 1) * rb;
+        acc[rr] = 0.0f;
+    }
+    for (int bi = 0; bi < nb; ++bi) {
+        float d[ROWS], mn[ROWS];
+#pragma unroll
+        for (int rr = 0; rr < ROWS; ++rr) {
+            const uint8_t* b = w[rr] + (size_t) bi * 176;
+            const uint32_t dm = __ldg((const uint32_t*) b);   // (b is 4-aligned: 176-byte blocks, rb a multiple of 4)
+            d[rr] = half_bits_to_float((uint16_t) (dm & 0xFFFFu));
+            mn[rr] = half_bits_to_float((uint16_t) (dm >> 16));
+        }
+        float p[ROWS];
+#pragma unroll
+        for (int rr = 0; rr < ROWS; ++rr) p[rr] = 0.0f;
+#pragma unroll
+        for (int j64 = 0; j64 < 4; ++j64) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int is = 2 * j64 + half;
+                const float xv = xs[xp(bi * 256 + 64 * j64 + 32 * half + lane)];
+#pragma unroll
+                for (int rr = 0; rr < ROWS; ++rr) {
+                    const uint8_t* b = w[rr] + (size_t) bi * 176;
+                    const uint8_t* q = b + 4;
+                    const uint8_t qh = __ldg(b + 16 + lane);
+                    const uint8_t lo = __ldg(b + 48 + 32 * j64 + lane);
+                    int sc, m;
+                    if (is < 4) {
+                        sc = __ldg(q + is) & 63, m = __ldg(q + is + 4) & 63;
+                    } else {
+                        const uint8_t qhi = __ldg(q + is + 4);
+                        sc = (qhi & 0xF) | ((__ldg(q + is - 4) >> 6) << 4);
+                        m = (qhi >> 4) | ((__ldg(q + is) >> 6) << 4);
+                    }
+                    const int val = (half ? (lo >> 4) : (lo & 0xF)) + (((qh >> is) & 1) ? 16 : 0);
+                    p[rr] += (d[rr] * (float) sc * (float) val - mn[rr] * (float) m) * xv;
+                }
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < ROWS; ++rr) acc[rr] += p[rr];
+    }
+    float v[ROWS];
+#pragma unroll
+    for (int rr = 0; rr < ROWS; ++rr) v[rr] = wsum(acc[rr]);
+    if (lane == 0) {
+#pragma unroll
+        for (int rr = 0; rr < ROWS; ++rr) {
+            const int row = r0 + rr;
+            if (row < N) y[row] = v[rr];
+        }
+    }
+}
+
+
 // (IK2_HEADGEMV: the LM head's GEMV - a vocabulary of ~200k rows - takes 32 rows a block instead of 16: half the
 //  blocks and half the input stages for the same rows.  A tiling choice only: a row's dot, its lanes and their order
 //  are untouched, so the logits are the same bytes.)
@@ -8257,6 +8338,12 @@ __constant__ int g_headgemv = 0;
 void set_headgemv(int on) {
     cudaMemcpyToSymbol(g_headgemv, &on, sizeof on);
     check("set_headgemv");
+}
+// (IK2_HEADQ: the head's Q5_K GEMV through mv_blocks_q5k_head_kernel - coalesced loads, four rows a warp
+//  in flight.  With both set, IK2_HEADQ wins for a Q5_K head and IK2_HEADGEMV keeps the others.)
+int g_headq = 0;   // (a host flag: mv_blocks' dispatch is host code - a __constant__ read there is the module's, not the copy)
+void set_headq(int on) {
+    g_headq = on;
 }
 
 template <int WARPS, int ROWS>
@@ -8281,6 +8368,11 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
     else if (N <= 512) launch_mv_blocks<2, 1>(type, W, N, K, x, y, s);
     else if (N <= 2048) launch_mv_blocks<4, 1>(type, W, N, K, x, y, s);
     else if (N <= 16384) launch_mv_blocks<4, 2>(type, W, N, K, x, y, s);
+    else if (g_headq && type == kQ5_K) {   // (IK2_HEADQ: the head's Q5_K rows, 4 a warp, all lanes live)
+        mv_blocks_q5k_head_kernel<8, 2><<<(unsigned) ((N + 15) / 16), 256, xp_floats(K) * 4, s>>>(
+            W, N, K, mv_row_bytes(type, K), x, y);
+        check("mv_blocks_q5k_head");
+    }
     else if (g_headgemv) launch_mv_blocks<8, 4>(type, W, N, K, x, y, s);   // (IK2_HEADGEMV: the head's 200k rows)
     else launch_mv_blocks<8, 2>(type, W, N, K, x, y, s);
     check("mv_blocks");

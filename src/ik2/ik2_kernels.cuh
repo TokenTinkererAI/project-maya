@@ -572,6 +572,8 @@ void set_kv4_mse(int on);
 void set_kv4_store(int pos);
 /// IK2_HEADGEMV: the LM head's GEMV at 32 rows a block (a tiling choice; the logits are the same bytes).
 void set_headgemv(int on);
+/// (IK2_HEADQ) the head's Q5_K GEMV: 4 rows a warp, every lane live; the non-bit-exact split.
+void set_headq(int on);
 /// IK2_KVAUDIT: the real-data error distribution of the 4-bit pack on `n` staging bytes (the fp8-form K/V a run wrote),
 /// both scales side by side - the numbers the synthetic selftests cannot give.
 void kv4_stage_audit(const uint8_t* d8, int n);

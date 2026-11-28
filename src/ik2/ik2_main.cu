@@ -6117,6 +6117,10 @@ int main(int argc, char** argv) {
         k::set_xglobal(1);
         std::printf("kernel tuning: the NVFP4 pair dot reads its input through global memory (no staging, no barrier)\n");
     }
+    if (getenv("IK2_HEADQ") && std::atoi(getenv("IK2_HEADQ"))) {   // (IK2_HEADQ: the head's Q5_K GEMV, 4 rows a warp)
+        k::set_headq(1);
+        std::printf("head Q5_K GEMV: 4 rows a warp, all lanes live (IK2_HEADQ)\n");
+    }
     if (getenv("IK2_HEADGEMV") && std::atoi(getenv("IK2_HEADGEMV"))) {   // (the LM head's GEMV: 32 rows a block)
         k::set_headgemv(1);
         std::printf("head GEMV: 32 rows a block (IK2_HEADGEMV)\n");
