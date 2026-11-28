@@ -246,6 +246,13 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
 constexpr int kGroupMax = 8;
 void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
                        int ty_up, size_t eb0, const float* x, int C, int F, float* gu, cudaStream_t s);
+/// (IK2_EXPA) the T = 1 decode's expert GEMVs: NVFP4 takes the specialised kernels (__launch_bounds__(128, 4), no
+/// shared staging, the next sub-block's words pipelined), every other format the generic path unchanged.
+void experts_gate_up_swiglu_t1(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
+                               const float* x, int C, int F, const float* sg, const float* su, float gcap,
+                               float ucap, uint16_t* h, cudaStream_t s);
+void experts_down_t1(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
+                     float* y, cudaStream_t s);
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s);
 /// Fused gate+up+softcapped-SwiGLU straight to h [S][F] FP16 (or h[row[g*8+t]][F] in _g, where sg/su are also

@@ -4291,6 +4291,109 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, siz
     }
 }
 
+
+// (IK2_EXPA: the decode's (T = 1) expert GEMVs, specialised for NVFP4 - the format 20 of the 24 down tensors and 12 of
+//  the 24 gate/up tensors use.  The sums are the generic kernels' to the bit (the same nvfp4_sub_dot calls in the same
+//  order, the same wsum); what changes is the shape: __launch_bounds__(128, 4) for 4 blocks an SM where the generic
+//  template had 2 (8 warps of 64), no shared staging of the input, and the next 16-value sub-block's scale and code
+//  words fetched before this one's dot runs - four independent chains (gate, up, this sub-block's loads, the next's)
+//  where the generic kernel had one serial 16-FMA chain a lane.  Unset: the generic path, unchanged.)
+constexpr int kExpaWarps = 4;
+constexpr int kExpaRowsGu = 2, kExpaRowsDown = 4;
+
+__device__ __forceinline__ void expa_nv_words(const uint8_t* b, int sub, uint32_t& sc, uint32_t& q0, uint32_t& q1) {
+    sc = __ldg((const uint32_t*) b);
+    q0 = __ldg((const uint32_t*) (b + 4 + sub * 8));
+    q1 = __ldg((const uint32_t*) (b + 8 + sub * 8));
+}
+
+template <int ROWS>
+__global__ __launch_bounds__(kExpaWarps * 32, 4) void experts_gate_up_swiglu_nvfp4_kernel(
+        const uint8_t* const* blob, const int* tok, size_t eb0, const float* x, int C, int F, size_t rb_gate,
+        size_t rb_up, const float* sg, const float* su, float gcap, float ucap, uint16_t* h) {
+    const int s = blockIdx.y;
+    const uint8_t* bl = blob[s];
+    const float* xs = x + (size_t) tok[s] * C;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const float sgs = sg ? sg[s] : 1.0f, sus = su ? su[s] : 1.0f;
+    const int nsub = C / 16;
+    for (int j = 0; j < ROWS; ++j) {
+        const int r = (blockIdx.x * kExpaWarps + warp) * ROWS + j;
+        if (r >= F) break;
+        const uint8_t* wg = bl + (size_t) r * rb_gate;
+        const uint8_t* wu = bl + eb0 + (size_t) r * rb_up;
+        float ag = 0.0f, au = 0.0f;
+        int sb = lane;
+        uint32_t gsc = 0, gq0 = 0, gq1 = 0, usc = 0, uq0 = 0, uq1 = 0;
+        if (sb < nsub) {
+            expa_nv_words(wg + (size_t) (sb >> 2) * 36, sb & 3, gsc, gq0, gq1);
+            expa_nv_words(wu + (size_t) (sb >> 2) * 36, sb & 3, usc, uq0, uq1);
+        }
+        while (sb < nsub) {   // (the next sub-block's words are in flight while this one's dots run)
+            const int nx = sb + 32;
+            uint32_t gsc2 = 0, gq02 = 0, gq12 = 0, usc2 = 0, uq02 = 0, uq12 = 0;
+            if (nx < nsub) {
+                expa_nv_words(wg + (size_t) (nx >> 2) * 36, nx & 3, gsc2, gq02, gq12);
+                expa_nv_words(wu + (size_t) (nx >> 2) * 36, nx & 3, usc2, uq02, uq12);
+            }
+            const int sub = sb & 3;
+            const float dg = ue4m3x((uint8_t) (gsc >> (8 * sub)));
+            const float du = ue4m3x((uint8_t) (usc >> (8 * sub)));
+            const float* x16 = xs + (size_t) sb * 16;
+            const float4 x0 = *(const float4*) (x16 + 0), x1 = *(const float4*) (x16 + 4);
+            const float4 x2 = *(const float4*) (x16 + 8), x3 = *(const float4*) (x16 + 12);
+            ag += dg * nvfp4_sub_dot(gq0, gq1, x0, x1, x2, x3);
+            au += du * nvfp4_sub_dot(uq0, uq1, x0, x1, x2, x3);
+            gsc = gsc2, gq0 = gq02, gq1 = gq12, usc = usc2, uq0 = uq02, uq1 = uq12;
+            sb = nx;
+        }
+        const float vg = wsum(ag), vu = wsum(au);
+        if (lane == 0) {
+            const float g = vg * sgs, u = vu * sus;
+            h[(size_t) s * F + r] =
+                f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+        }
+    }
+}
+
+template <int ROWS>
+__global__ __launch_bounds__(kExpaWarps * 32, 4) void experts_down_nvfp4_kernel(
+        const uint8_t* const* blob, size_t off_down, const uint16_t* h, int C, int F, size_t rb_down, float* y) {
+    const int s = blockIdx.y;
+    const uint8_t* w = blob[s] + off_down;
+    const uint16_t* hs = h + (size_t) s * F;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nsub = F / 16;
+    for (int j = 0; j < ROWS; ++j) {
+        const int row = (blockIdx.x * kExpaWarps + warp) * ROWS + j;
+        if (row >= C) break;
+        const uint8_t* wr = w + (size_t) row * rb_down;
+        float acc = 0.0f;
+        int sb = lane;
+        uint32_t sc = 0, q0 = 0, q1 = 0;
+        if (sb < nsub) expa_nv_words(wr + (size_t) (sb >> 2) * 36, sb & 3, sc, q0, q1);
+        while (sb < nsub) {
+            const int nx = sb + 32;
+            uint32_t sc2 = 0, q02 = 0, q12 = 0;
+            if (nx < nsub) expa_nv_words(wr + (size_t) (nx >> 2) * 36, nx & 3, sc2, q02, q12);
+            const int sub = sb & 3;
+            const float d = ue4m3x((uint8_t) (sc >> (8 * sub)));
+            const uint16_t* hp = hs + (size_t) sb * 16;
+            const uint4 u0 = __ldg((const uint4*) hp), u1 = __ldg((const uint4*) (hp + 8));
+            const float2 f0 = u32_to_f2(u0.x), f1 = u32_to_f2(u0.y), f2 = u32_to_f2(u0.z), f3 = u32_to_f2(u0.w);
+            const float2 f4 = u32_to_f2(u1.x), f5 = u32_to_f2(u1.y), f6 = u32_to_f2(u1.z), f7 = u32_to_f2(u1.w);
+            acc += d * nvfp4_sub_dot(q0, q1, make_float4(f0.x, f0.y, f1.x, f1.y), make_float4(f2.x, f2.y, f3.x, f3.y),
+                                     make_float4(f4.x, f4.y, f5.x, f5.y), make_float4(f6.x, f6.y, f7.x, f7.y));
+            sc = sc2, q0 = q02, q1 = q12;
+            sb = nx;
+        }
+        const float v = wsum(acc);
+        if (lane == 0) y[(size_t) s * C + row] = v;
+    }
+}
+
 // ---- grouped: an expert's rows read once for every token that picked it (a verify window's few tokens)
 
 // a warp's dots of one row (blocks of `type`) with n <= N_CAP inputs (each K values, F32 or FP16 rows in global memory)
@@ -7961,6 +8064,42 @@ void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, in
                                                          mv_row_bytes(ty_down, F), y);
     check("experts_down_g");
 }
+
+// (IK2_EXPA's dispatch: NVFP4 on both gate and up - or down - takes the specialised kernel, every other format the
+//  generic path unchanged.  The gate is read once.)
+bool expa_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("IK2_EXPA");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+void experts_gate_up_swiglu_t1(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
+                               const float* x, int C, int F, const float* sg, const float* su, float gcap,
+                               float ucap, uint16_t* h, cudaStream_t s) {
+    if (expa_on() && ty_gate == kNVFP4 && ty_up == kNVFP4) {
+        const dim3 g((unsigned) ((F + kExpaWarps * kExpaRowsGu - 1) / (kExpaWarps * kExpaRowsGu)), (unsigned) S);
+        experts_gate_up_swiglu_nvfp4_kernel<kExpaRowsGu><<<g, kExpaWarps * 32, 0, s>>>(
+            blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h);
+        check("experts_gate_up_swiglu_t1");
+        return;
+    }
+    experts_gate_up_swiglu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s);
+}
+
+void experts_down_t1(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
+                     float* y, cudaStream_t s) {
+    if (expa_on() && ty_down == kNVFP4) {
+        const dim3 g((unsigned) ((C + kExpaWarps * kExpaRowsDown - 1) / (kExpaWarps * kExpaRowsDown)), (unsigned) S);
+        experts_down_nvfp4_kernel<kExpaRowsDown><<<g, kExpaWarps * 32, 0, s>>>(blob, off_down, h, C, F,
+                                                                              mv_row_bytes(ty_down, F), y);
+        check("experts_down_t1");
+        return;
+    }
+    experts_down(blob, S, ty_down, off_down, h, C, F, y, s);
+}
+
 
 template <int WARPS, int ROWS>
 void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up,

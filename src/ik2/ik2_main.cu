@@ -5079,12 +5079,20 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 // (the launch block's four calls, as one each - a bench's figure for what a fusion would save)
                 double k0 = g_droute ? now() : 0.0;
                 ik2::watch::note("the experts' gate/up");
-                k::experts_gate_up_swiglu(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, psg + p0,
-                                          psu + p0, c.gate_cap, c.up_cap, W.h16 + (size_t) p0 * F, g_s);
+                if (T == 1)   // (IK2_EXPA: the decode's NVFP4 GEMVs, specialised; the rest of the path is unchanged)
+                    k::experts_gate_up_swiglu_t1(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F,
+                                                 psg + p0, psu + p0, c.gate_cap, c.up_cap, W.h16 + (size_t) p0 * F, g_s);
+                else
+                    k::experts_gate_up_swiglu(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, psg + p0,
+                                              psu + p0, c.gate_cap, c.up_cap, W.h16 + (size_t) p0 * F, g_s);
                 if (g_droute) g_dr_lk[2 * part] += now() - k0, k0 = now();
                 ik2::watch::note("the experts' down");
-                k::experts_down(pb + p0, n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16 + (size_t) p0 * F, C, F,
-                                W.y32 + (size_t) p0 * C, g_s);
+                if (T == 1)   // (IK2_EXPA: the decode's NVFP4 down GEMVs, specialised)
+                    k::experts_down_t1(pb + p0, n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16 + (size_t) p0 * F, C, F,
+                                       W.y32 + (size_t) p0 * C, g_s);
+                else
+                    k::experts_down(pb + p0, n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16 + (size_t) p0 * F, C, F,
+                                    W.y32 + (size_t) p0 * C, g_s);
                 if (g_droute) g_dr_lk[2 * part + 1] += now() - k0;
             }
             if (g_droute) g_dr_lnch += now() - tc1, g_dr_host += now() - dr_h0;   // (the launches; and the whole of
