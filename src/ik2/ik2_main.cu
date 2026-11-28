@@ -6117,6 +6117,11 @@ int main(int argc, char** argv) {
         k::set_xglobal(1);
         std::printf("kernel tuning: the NVFP4 pair dot reads its input through global memory (no staging, no barrier)\n");
     }
+    if (getenv("IK2_EXPB") && std::atoi(getenv("IK2_EXPB"))) {   // (IK2_EXPB: Step B's NVFP4 expert kernels)
+        const bool exa = getenv("IK2_EXPA") && std::atoi(getenv("IK2_EXPA"));
+        std::printf("expert Step B: rows in flight over a shared x, FMA dots (IK2_EXPB)%s\n",
+                    exa ? "" : " - inert without IK2_EXPA=1 (the kernels it changes are EXPA's)");
+    }
     if (getenv("IK2_HEADQ") && std::atoi(getenv("IK2_HEADQ"))) {   // (IK2_HEADQ: the head's Q5_K GEMV, 4 rows a warp)
         k::set_headq(1);
         std::printf("head Q5_K GEMV: 4 rows a warp, all lanes live (IK2_HEADQ)\n");

@@ -8065,8 +8065,118 @@ void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, in
     check("experts_down_g");
 }
 
+
+// (IK2_EXPB: Step B on the same two kernels - the instruction side.  The lanes, the block words and the products are
+//  Step A's; what changes is that the rows of a warp are turned inside out (one 16-value input load and one decode of
+//  its scale serve every row the warp has in flight, instead of each row re-loading and re-converting them), that the
+//  dot is nvfp4_sub_dot_fma's - 16 FFMA and 3 adds instead of 16 multiplies and 15 adds, the same products with each
+//  sum fused into its term - and that the prefetch's registers are gone (the rows' chains are the pipeline now).
+//  FP32 throughout, no packed half math, no shared staging.  Not bit-exact: FMA's rounding and the rows' interleaving
+//  differ from Step A's; the gate is the score.)
+template <int ROWS>
+__global__ __launch_bounds__(kExpaWarps * 32, 4) void experts_gate_up_swiglu_nvfp4b_kernel(
+        const uint8_t* const* blob, const int* tok, size_t eb0, const float* x, int C, int F, size_t rb_gate,
+        size_t rb_up, const float* sg, const float* su, float gcap, float ucap, uint16_t* h) {
+    const int s = blockIdx.y;
+    const uint8_t* bl = blob[s];
+    const float* xs = x + (size_t) tok[s] * C;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float sgs = sg ? sg[s] : 1.0f, sus = su ? su[s] : 1.0f;
+    const int nsub = C / 16;
+    const int base = (blockIdx.x * kExpaWarps + warp) * ROWS;
+    const uint8_t* wg[ROWS];
+    const uint8_t* wu[ROWS];
+    float ag[ROWS], au[ROWS];
+#pragma unroll
+    for (int j = 0; j < ROWS; ++j) {
+        const int r = base + j;
+        const int rr = r < F ? r : F - 1;
+        wg[j] = bl + (size_t) rr * rb_gate;
+        wu[j] = bl + eb0 + (size_t) rr * rb_up;
+        ag[j] = au[j] = 0.0f;
+    }
+    for (int sb = lane; sb < nsub; sb += 32) {
+        const int blk = sb >> 2, sub = sb & 3;
+        const float* x16 = xs + (size_t) sb * 16;
+        const float4 x0 = *(const float4*) (x16 + 0), x1 = *(const float4*) (x16 + 4);
+        const float4 x2 = *(const float4*) (x16 + 8), x3 = *(const float4*) (x16 + 12);
+#pragma unroll
+        for (int j = 0; j < ROWS; ++j) {
+            const uint8_t* bg = wg[j] + (size_t) blk * 36;
+            const uint8_t* bu = wu[j] + (size_t) blk * 36;
+            const float dg = ue4m3x((uint8_t) (*(const uint32_t*) bg >> (8 * sub)));
+            const float du = ue4m3x((uint8_t) (*(const uint32_t*) bu >> (8 * sub)));
+            ag[j] += dg * nvfp4_sub_dot_fma(*(const uint32_t*) (bg + 4 + sub * 8),
+                                            *(const uint32_t*) (bg + 8 + sub * 8), x0, x1, x2, x3);
+            au[j] += du * nvfp4_sub_dot_fma(*(const uint32_t*) (bu + 4 + sub * 8),
+                                            *(const uint32_t*) (bu + 8 + sub * 8), x0, x1, x2, x3);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; ++j) {
+        const float vg = wsum(ag[j]), vu = wsum(au[j]);
+        const int r = base + j;
+        if (lane == 0 && r < F) {
+            const float g = vg * sgs, u = vu * sus;
+            h[(size_t) s * F + r] =
+                f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+        }
+    }
+}
+
+template <int ROWS>
+__global__ __launch_bounds__(kExpaWarps * 32, 4) void experts_down_nvfp4b_kernel(
+        const uint8_t* const* blob, size_t off_down, const uint16_t* h, int C, int F, size_t rb_down, float* y) {
+    const int s = blockIdx.y;
+    const uint8_t* w = blob[s] + off_down;
+    const uint16_t* hs = h + (size_t) s * F;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nsub = F / 16;
+    const int base = (blockIdx.x * kExpaWarps + warp) * ROWS;
+    const uint8_t* wr[ROWS];
+    float acc[ROWS];
+#pragma unroll
+    for (int j = 0; j < ROWS; ++j) {
+        const int row = base + j;
+        wr[j] = w + (size_t) (row < C ? row : C - 1) * rb_down;
+        acc[j] = 0.0f;
+    }
+    for (int sb = lane; sb < nsub; sb += 32) {
+        const int blk = sb >> 2, sub = sb & 3;
+        const uint16_t* hp = hs + (size_t) sb * 16;
+        const uint4 u0 = __ldg((const uint4*) hp), u1 = __ldg((const uint4*) (hp + 8));
+        const float2 f0 = u32_to_f2(u0.x), f1 = u32_to_f2(u0.y), f2 = u32_to_f2(u0.z), f3 = u32_to_f2(u0.w);
+        const float2 f4 = u32_to_f2(u1.x), f5 = u32_to_f2(u1.y), f6 = u32_to_f2(u1.z), f7 = u32_to_f2(u1.w);
+        const float4 x0 = make_float4(f0.x, f0.y, f1.x, f1.y), x1 = make_float4(f2.x, f2.y, f3.x, f3.y);
+        const float4 x2 = make_float4(f4.x, f4.y, f5.x, f5.y), x3 = make_float4(f6.x, f6.y, f7.x, f7.y);
+#pragma unroll
+        for (int j = 0; j < ROWS; ++j) {
+            const uint8_t* b = wr[j] + (size_t) blk * 36;
+            const float d = ue4m3x((uint8_t) (*(const uint32_t*) b >> (8 * sub)));
+            acc[j] += d * nvfp4_sub_dot_fma(*(const uint32_t*) (b + 4 + sub * 8),
+                                            *(const uint32_t*) (b + 8 + sub * 8), x0, x1, x2, x3);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; ++j) {
+        const float v = wsum(acc[j]);
+        const int row = base + j;
+        if (lane == 0 && row < C) y[(size_t) s * C + row] = v;
+    }
+}
+
 // (IK2_EXPA's dispatch: NVFP4 on both gate and up - or down - takes the specialised kernel, every other format the
 //  generic path unchanged.  The gate is read once.)
+// (IK2_EXPB: Step B of the NVFP4 expert pair - rows in flight over one shared x, FMA dots.  It changes only what
+//  IK2_EXPA=1 selects, so it is inert without it; the banner says so.)
+bool expb_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("IK2_EXPB");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 bool expa_on() {
     static const bool v = [] {
         const char* e = std::getenv("IK2_EXPA");
@@ -8080,8 +8190,12 @@ void experts_gate_up_swiglu_t1(const uint8_t* const* blob, const int* tok, int S
                                float ucap, uint16_t* h, cudaStream_t s) {
     if (expa_on() && ty_gate == kNVFP4 && ty_up == kNVFP4) {
         const dim3 g((unsigned) ((F + kExpaWarps * kExpaRowsGu - 1) / (kExpaWarps * kExpaRowsGu)), (unsigned) S);
-        experts_gate_up_swiglu_nvfp4_kernel<kExpaRowsGu><<<g, kExpaWarps * 32, 0, s>>>(
-            blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h);
+        if (expb_on())   // (IK2_EXPB: the same rows with the loop turned inside out and FMA dots)
+            experts_gate_up_swiglu_nvfp4b_kernel<kExpaRowsGu><<<g, kExpaWarps * 32, 0, s>>>(
+                blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h);
+        else
+            experts_gate_up_swiglu_nvfp4_kernel<kExpaRowsGu><<<g, kExpaWarps * 32, 0, s>>>(
+                blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h);
         check("experts_gate_up_swiglu_t1");
         return;
     }
@@ -8092,8 +8206,12 @@ void experts_down_t1(const uint8_t* const* blob, int S, int ty_down, size_t off_
                      float* y, cudaStream_t s) {
     if (expa_on() && ty_down == kNVFP4) {
         const dim3 g((unsigned) ((C + kExpaWarps * kExpaRowsDown - 1) / (kExpaWarps * kExpaRowsDown)), (unsigned) S);
-        experts_down_nvfp4_kernel<kExpaRowsDown><<<g, kExpaWarps * 32, 0, s>>>(blob, off_down, h, C, F,
-                                                                              mv_row_bytes(ty_down, F), y);
+        if (expb_on())
+            experts_down_nvfp4b_kernel<kExpaRowsDown><<<g, kExpaWarps * 32, 0, s>>>(blob, off_down, h, C, F,
+                                                                                    mv_row_bytes(ty_down, F), y);
+        else
+            experts_down_nvfp4_kernel<kExpaRowsDown><<<g, kExpaWarps * 32, 0, s>>>(blob, off_down, h, C, F,
+                                                                                  mv_row_bytes(ty_down, F), y);
         check("experts_down_t1");
         return;
     }
