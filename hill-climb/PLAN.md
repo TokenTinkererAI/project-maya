@@ -1,4 +1,4 @@
-# Inkling-2-Mini UD-Q3_K_XL hill-climb — RTX 3060 Ti 8 GB
+﻿# Inkling-2-Mini UD-Q3_K_XL hill-climb â€” RTX 3060 Ti 8 GB
 
 ## Lab port (GTX 1070, Pascal sm_61, 2026-11-22)
 
@@ -6,165 +6,165 @@ Port via STRATA_IK2_PASCAL: ik2_kernels.cu :924 guard `#if defined(STRATA_USE_HI
 
 Bench env: ~/maya, model /home/lab/lab/inkling/models/Inkling-2-Mini-UD-Q3_K_XL.gguf, ctx 16384, IK2_KV=fp8, WARM=natural profile, ROOM_MB=64, bench tokens as Windows. Build: cmake -DSTRATA_ENABLE_CUDA=ON -DSTRATA_IK2_PASCAL=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DCMAKE_CUDA_COMPILER=/opt/cuda-12.8/bin/nvcc -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14.
 
-### Lane-on result (18 replicates, bench2 ctrl arms contaminated — env var leaked into all arms, so all 18 runs were IK2_CPU_FRAC=0.5): generation 18.31-18.49 → median 18.40 tok/s ±0.5%; tier 1201 slots / 4.6 GiB; cache ~87k hits / ~11k misses (~88% tier hit at 16K); lane split 0.35-0.50 of misses, 75 MiB/token offloaded, 0.32 ms/visit; prompt 22.7-23.2 tok/s. vs abandoned llama.cpp attempt: 12.3 t/s @16K → +49%. No slot deaths, coherent, 18 clean exits. TRUE lane-off control pending (bench-nolane, env -u).
+### Lane-on result (18 replicates, bench2 ctrl arms contaminated â€” env var leaked into all arms, so all 18 runs were IK2_CPU_FRAC=0.5): generation 18.31-18.49 â†’ median 18.40 tok/s Â±0.5%; tier 1201 slots / 4.6 GiB; cache ~87k hits / ~11k misses (~88% tier hit at 16K); lane split 0.35-0.50 of misses, 75 MiB/token offloaded, 0.32 ms/visit; prompt 22.7-23.2 tok/s. vs abandoned llama.cpp attempt: 12.3 t/s @16K â†’ +49%. No slot deaths, coherent, 18 clean exits. TRUE lane-off control pending (bench-nolane, env -u).
 
 ## E11 RESULT
 
 ### E11 width-long probe (2026-11-22, user question: dspark uses longer lengths)
 
-Widths 5/6/7 with the Q3_K GGUF drafter, 16K ctx, live decode env + IK2_DRAFT_OFF=1, 2× --gen 256 each (log e11-width-long.log): w5 12.73/13.51 tok/s (verify 142-143 ms), w6 11.81/12.36 (160-161 ms), w7 10.95/10.74 (177-181 ms) — monotonic decline. Acceptance by position (w5 histogram 59 34 21 11 5 0 0 0): positions 5+ accepted ~5 of ~125 windows; tok/step flat ~2.0 at all widths; each extra position ≈ +18-20 ms verify for ~zero return. Optimum stays width 2 (17.0-17.4, E10 probe), 2× under plain decode 33.7. DSpark's long-window design assumes a RESIDENT target (verify = compute only); on the offload path every position pays full PCIe. Engine's adaptive SpecCtl (decay 0.85) already converges toward short windows — E11 default-mode 15.4 vs pinned w5 ~13. Long-window lever CLOSED. (2026-11-22): quantized drafter capability — DONE (user request; economics unchanged)
+Widths 5/6/7 with the Q3_K GGUF drafter, 16K ctx, live decode env + IK2_DRAFT_OFF=1, 2Ã— --gen 256 each (log e11-width-long.log): w5 12.73/13.51 tok/s (verify 142-143 ms), w6 11.81/12.36 (160-161 ms), w7 10.95/10.74 (177-181 ms) â€” monotonic decline. Acceptance by position (w5 histogram 59 34 21 11 5 0 0 0): positions 5+ accepted ~5 of ~125 windows; tok/step flat ~2.0 at all widths; each extra position â‰ˆ +18-20 ms verify for ~zero return. Optimum stays width 2 (17.0-17.4, E10 probe), 2Ã— under plain decode 33.7. DSpark's long-window design assumes a RESIDENT target (verify = compute only); on the offload path every position pays full PCIe. Engine's adaptive SpecCtl (decay 0.85) already converges toward short windows â€” E11 default-mode 15.4 vs pinned w5 ~13. Long-window lever CLOSED. (2026-11-22): quantized drafter capability â€” DONE (user request; economics unchanged)
 
-User asked for the capability despite the proven negative (@E10/@b33@: drafting 2.3× slower on offload, acceptance ~0.30).
+User asked for the capability despite the proven negative (@E10/@b33@: drafting 2.3Ã— slower on offload, acceptance ~0.30).
 
-- **Q3_K dspark GGUF built**: llama-quantize (vendored third_party/llama.cpp @3cf03257f, `tools/quantize/main.cpp`, CPU build) quantized the sha-verified unsloth BF16 dspark GGUF (606.4 MiB, 16 BPW) → `C:\LLM models\Maya-data\models\inkling-2-mini\dspark-Inkling-2-Mini-Q3_K.gguf` (142.6 MiB weights, 3.76 BPW; 1 F16 fallback tensor `dspark_fuse` [4,4]). Tensor mix: Q3_K×21, Q4_K×7, Q5_K×2, F32×23 (norms/biases/mask), F16×1; embeddings + LM head remain borrowed from target. Identity vs mtp.safetensors verified by content (norms max abs diff 0.0 under correct name pairing).
-- **Engine GGUF-drafter support** (ik2_draft.cu): gg_open header reader :169, WMat blocks-or-BF16 :283, gemm_q :448 (activation widened to FP16 once per 512-row chunk → k::decode_f16 → existing FP16 GEMM; weights NEVER dequantized on device — blocks stay blocks), load_gguf :559 (GGUF names, gate+up concat gate-first, markov_w1 decoded once to BF16 for rnn_inputs row gathers), dispatch :730 (*.gguf → load_gguf); ik2_main.cu :5667 ON-only stats line. Safetensors path untouched.
-- **Gates**: BF16 regression 40-token greedy byte-identical prefix vs pre-change binary (fc, mtp.safetensors, IK2_DRAFT_OFF=1, ctx 16384) ✔; Release rebuilt + re-copied (Release→build gotcha); pre-df backup untouched.
-- **Numbers (ctx 16384, IK2_DRAFT_OFF=1, gen 256)**: Q3_K drafter 437 MiB resident (BF16 809) → tier 594 slots/2.3 GiB (BF16 499/2.0); drafting 15.38 tok/s (BF16 14.27); acceptance/drafted token 0.363 (BF16 0.353 — no material loss, slightly better within noise); coherent output; no slot deaths/OOM. Orchestrator spot (gen 64): loads, drafts, exits 0 — warm-in dominated short run as expected.
-- **Verdict**: capability works — quantized drafter is smaller AND slightly faster while drafting, and the freed 372 MiB buys 95 tier slots. Drafting still loses to plain decode (~33.7) on the offload path; unchanged conclusion, now with the option usable on any GGUF drafter. Live config unchanged (no --draft).
+- **Q3_K dspark GGUF built**: llama-quantize (vendored third_party/llama.cpp @3cf03257f, `tools/quantize/main.cpp`, CPU build) quantized the sha-verified unsloth BF16 dspark GGUF (606.4 MiB, 16 BPW) â†’ `C:\LLM models\Maya-data\models\inkling-2-mini\dspark-Inkling-2-Mini-Q3_K.gguf` (142.6 MiB weights, 3.76 BPW; 1 F16 fallback tensor `dspark_fuse` [4,4]). Tensor mix: Q3_KÃ—21, Q4_KÃ—7, Q5_KÃ—2, F32Ã—23 (norms/biases/mask), F16Ã—1; embeddings + LM head remain borrowed from target. Identity vs mtp.safetensors verified by content (norms max abs diff 0.0 under correct name pairing).
+- **Engine GGUF-drafter support** (ik2_draft.cu): gg_open header reader :169, WMat blocks-or-BF16 :283, gemm_q :448 (activation widened to FP16 once per 512-row chunk â†’ k::decode_f16 â†’ existing FP16 GEMM; weights NEVER dequantized on device â€” blocks stay blocks), load_gguf :559 (GGUF names, gate+up concat gate-first, markov_w1 decoded once to BF16 for rnn_inputs row gathers), dispatch :730 (*.gguf â†’ load_gguf); ik2_main.cu :5667 ON-only stats line. Safetensors path untouched.
+- **Gates**: BF16 regression 40-token greedy byte-identical prefix vs pre-change binary (fc, mtp.safetensors, IK2_DRAFT_OFF=1, ctx 16384) âœ”; Release rebuilt + re-copied (Releaseâ†’build gotcha); pre-df backup untouched.
+- **Numbers (ctx 16384, IK2_DRAFT_OFF=1, gen 256)**: Q3_K drafter 437 MiB resident (BF16 809) â†’ tier 594 slots/2.3 GiB (BF16 499/2.0); drafting 15.38 tok/s (BF16 14.27); acceptance/drafted token 0.363 (BF16 0.353 â€” no material loss, slightly better within noise); coherent output; no slot deaths/OOM. Orchestrator spot (gen 64): loads, drafts, exits 0 â€” warm-in dominated short run as expected.
+- **Verdict**: capability works â€” quantized drafter is smaller AND slightly faster while drafting, and the freed 372 MiB buys 95 tier slots. Drafting still loses to plain decode (~33.7) on the offload path; unchanged conclusion, now with the option usable on any GGUF drafter. Live config unchanged (no --draft).
 
 ## v1.1.74 comparison (2026-11-22): stock loses on this PC; our tree stays best
 
 Cloned to `C:\LLM models\project-maya-new` (v1.1.74, 861e211/e8d4f29), built stock Release (BUILD_EXIT 0). Headline upstream changes: experts-out-before-cache + KV lending at long ctx; own offload CPU lane with 'decode mode: lane parity' auto-split; Windows officially supported; Answers at once (resident). Q3_K_XL still unsupported upstream (our kernels remain ours alone).
 
-Q4_K_XL@131K bench, 6× --gen 256, log newvsours.log:
+Q4_K_XL@131K bench, 6Ã— --gen 256, log newvsours.log:
 - A stock defaults: FAILS AT LOAD (experts-not-held could not be pinned; no bench ran).
-- B stock + our env knobs (KV fp8, WARM natural, ROOM 64, POP_OUT live): tier 439/1.8 GiB, prefill 38 tok/s, then `expert cache: no slot free` EVERY run — the E9 pool-floor bug (pmin=0, one-slot pool) is still upstream. Lane parity measured 495 us/visit with lane vs 814 without, tier 49% of profile picks — never got to decode.
+- B stock + our env knobs (KV fp8, WARM natural, ROOM 64, POP_OUT live): tier 439/1.8 GiB, prefill 38 tok/s, then `expert cache: no slot free` EVERY run â€” the E9 pool-floor bug (pmin=0, one-slot pool) is still upstream. Lane parity measured 495 us/visit with lane vs 814 without, tier 49% of profile picks â€” never got to decode.
 - C ours full env: 27.4 tok/s median (27.11-27.61). D ours no-frac: 20.5.
 - Verdict: our tuned v1.1.73 tree wins by default; stock 1.74 cannot complete one decode here. Our patch saved at hill-climb\our-v1173-tuned.patch (12 files, +1614).
-- Open question: upstream's lane-parity system + KV lending may beat our E6/E9 once the pool-floor fix is applied — port direction (our fixes onto 1.74) pending user decision.
+- Open question: upstream's lane-parity system + KV lending may beat our E6/E9 once the pool-floor fix is applied â€” port direction (our fixes onto 1.74) pending user decision.
 
 ### Fixed-stock re-bench (2026-11-22, pool-floor fix ported to the clone; log new-fixed-q4.log)
 
-Minimal fix ported by orchestrator to `project-maya-new\src\ik2\ik2_main.cu` (13-line delta): kPoolFloor=8 in EC::init (`pmin[p]=min(max(min_base,8),pmax[p])` + budget-guard die) and lazy retry 2→6. BUILD_EXIT=0.
+Minimal fix ported by orchestrator to `project-maya-new\src\ik2\ik2_main.cu` (13-line delta): kPoolFloor=8 in EC::init (`pmin[p]=min(max(min_base,8),pmax[p])` + budget-guard die) and lazy retry 2â†’6. BUILD_EXIT=0.
 
-Arm E — fixed stock, arm-B env exactly (no IK2_CPU_FRAC; upstream lane parity left to itself), Q4_K_XL@131K, 6× --gen 256:
-- Decode 19.73/19.98/20.06/20.02/19.89/19.94 → **median 19.98 tok/s** (±0.8% tight, no slot deaths — fix holds in anger).
-- Lane parity engaged: 10 avx2 threads, expert 155/206 µs CPU vs 172/324 over bus; calibration printed ~495 µs/visit with lane vs ~817 without; tier 433/1.8 GiB at 49% profile coverage; decode = CUDA-graph path ('resident path's launches, a CUDA graph each'). Prefill 37.5-38.0 tok/s.
-- vs our tree arm C (same model/env semantics + IK2_CPU_FRAC 0.5): **27.4 tok/s → our v1.1.73 tree wins by +37%** even against FIXED 1.74 machinery.
-- Verdict: upstream's lane-parity + graph decode loses to our host-DMA + E9 adaptive CPU lane on this 8 GB card (their per-visit lane estimate ~495 µs vs actual ~1.04 ms/visit at 20 tok/s). Port direction CLOSED: keep our tree as the working engine; `project-maya-new` stays as a reference clone with the pool-floor fix in its tree. Revisit only if a future release changes the graph/laneparity architecture or reworks EC::init upstream.
+Arm E â€” fixed stock, arm-B env exactly (no IK2_CPU_FRAC; upstream lane parity left to itself), Q4_K_XL@131K, 6Ã— --gen 256:
+- Decode 19.73/19.98/20.06/20.02/19.89/19.94 â†’ **median 19.98 tok/s** (Â±0.8% tight, no slot deaths â€” fix holds in anger).
+- Lane parity engaged: 10 avx2 threads, expert 155/206 Âµs CPU vs 172/324 over bus; calibration printed ~495 Âµs/visit with lane vs ~817 without; tier 433/1.8 GiB at 49% profile coverage; decode = CUDA-graph path ('resident path's launches, a CUDA graph each'). Prefill 37.5-38.0 tok/s.
+- vs our tree arm C (same model/env semantics + IK2_CPU_FRAC 0.5): **27.4 tok/s â†’ our v1.1.73 tree wins by +37%** even against FIXED 1.74 machinery.
+- Verdict: upstream's lane-parity + graph decode loses to our host-DMA + E9 adaptive CPU lane on this 8 GB card (their per-visit lane estimate ~495 Âµs vs actual ~1.04 ms/visit at 20 tok/s). Port direction CLOSED: keep our tree as the working engine; `project-maya-new` stays as a reference clone with the pool-floor fix in its tree. Revisit only if a future release changes the graph/laneparity architecture or reworks EC::init upstream.
 
 ## PREFILL PHASE (2026-11-22, opened after decode settled at ~29.7)
 
 Targets: prefill tok/s at real prompt lengths; short-prompt TTFT secondary; decode env FIXED (IK2_UNSUPPORTED=1, IK2_KV=fp8, WARM natural profile, ROOM 64, POP_OUT live.bin, CPU_FRAC 0.5); 131072 ctx stays.
 
-### Baselines (6× --gen 8, fresh process each; make_prefill_prompts.py built natural 512/2048/8192-token prompts from docs text; bench-prefill.ps1)
-- 22-token (decode bench prompt): 42-44 tok/s, 2211 misses, 8.4 GiB — fetch-dominated single pass (~0.34 s of 0.55 s).
+### Baselines (6Ã— --gen 8, fresh process each; make_prefill_prompts.py built natural 512/2048/8192-token prompts from docs text; bench-prefill.ps1)
+- 22-token (decode bench prompt): 42-44 tok/s, 2211 misses, 8.4 GiB â€” fetch-dominated single pass (~0.34 s of 0.55 s).
 - 512: **~457 tok/s** (444-465), 4112 misses, 15.8 GiB, ~1.12 s.
 - 2048: **~1011 tok/s** (985-1030), 4528 misses, 17.4 GiB, ~2.03 s (experts 0.40 s, uploads 0.01).
-- 8192: first attempt failed (45 KB command line > Windows limit) — engine supports `--tokens @FILE` (ik2_main.cu:4674).
+- 8192: first attempt failed (45 KB command line > Windows limit) â€” engine supports `--tokens @FILE` (ik2_main.cu:4674).
 
 ### Structural facts (code-verified)
-- Offload prefill = token-major chunk loop (:6695, forward→exec grouped-GEMM chunk branch); layer-major super-chunk (forward_prefill_sup) needs T_sup>0 → ≥20 GiB free VRAM (:5633) → OFF on 8 GB. IK2_SUP dead here.
-- prefetch_layer returns immediately on g_off (:1807) → IK2_PF_P irrelevant on this path.
-- Per-chunk pick-union fetches essentially ALL experts once (17.4 GiB per 2048-chunk, content-independent) → n-chunk prompt refetches n×.
-- CPU lane (IK2_CPU_FRAC) lives in the S<=64 token path (:3885) → NOT engaged at prefill (S=T·K≫64); grouped branch :3855-3883 runs GPU-only. **CORRECTED during P1 control run**: first c2048-a log shows the lane DOES engage at prefill with frac 0.5 (7 threads, 752 experts computed, **629 waited for**, 0.51 ms/visit, `cpu lane split: 0.50 … 2.95 experts a visit`) — the E9 adaptive split sits in the shared exec offload branch. Possible prefill regression source (GPU waits on late CPU experts). Isolate after P1 arms with a frac-0 arm at 8192.
-- Compute ceiling empirically ~1000+ tok/s at 2048 (34 GFLOP/token × 1011 ≈ 34 TFLOPS effective — fp16 tensor fast paths); fetch floor at 2048: 17.4 GiB ÷ 24.5 GiB/s ≈ 0.71 s.
+- Offload prefill = token-major chunk loop (:6695, forwardâ†’exec grouped-GEMM chunk branch); layer-major super-chunk (forward_prefill_sup) needs T_sup>0 â†’ â‰¥20 GiB free VRAM (:5633) â†’ OFF on 8 GB. IK2_SUP dead here.
+- prefetch_layer returns immediately on g_off (:1807) â†’ IK2_PF_P irrelevant on this path.
+- Per-chunk pick-union fetches essentially ALL experts once (17.4 GiB per 2048-chunk, content-independent) â†’ n-chunk prompt refetches nÃ—.
+- CPU lane (IK2_CPU_FRAC) lives in the S<=64 token path (:3885) â†’ NOT engaged at prefill (S=TÂ·Kâ‰«64); grouped branch :3855-3883 runs GPU-only. **CORRECTED during P1 control run**: first c2048-a log shows the lane DOES engage at prefill with frac 0.5 (7 threads, 752 experts computed, **629 waited for**, 0.51 ms/visit, `cpu lane split: 0.50 â€¦ 2.95 experts a visit`) â€” the E9 adaptive split sits in the shared exec offload branch. Possible prefill regression source (GPU waits on late CPU experts). Isolate after P1 arms with a frac-0 arm at 8192.
+- Compute ceiling empirically ~1000+ tok/s at 2048 (34 GFLOP/token Ã— 1011 â‰ˆ 34 TFLOPS effective â€” fp16 tensor fast paths); fetch floor at 2048: 17.4 GiB Ã· 24.5 GiB/s â‰ˆ 0.71 s.
 
 ### Planned levers (one change each)
-- P1: --chunk 2048→8192 at 8192-token prompt: one 17.4 GiB union fetch instead of 4 (~2.1 s of ~8 s). Watch VRAM (Tm buffers + sliding KV window+chunk ≈ +90 MiB fp8) for OOM/slot deaths.
-- P2: short-prompt TTFT (22-512 tok): profile-weighted prefill prefetch (predict union from W.use before routing sync) — offload analogue of prefetch_layer, est −0.1-0.3 s.
-- P3 (speculative): CPU-lane extension to prefill union — RAM-side compute ≈ saved fetch time, likely a wash; only if P1/P2 leave fetch critical.
+- P1: --chunk 2048â†’8192 at 8192-token prompt: one 17.4 GiB union fetch instead of 4 (~2.1 s of ~8 s). Watch VRAM (Tm buffers + sliding KV window+chunk â‰ˆ +90 MiB fp8) for OOM/slot deaths.
+- P2: short-prompt TTFT (22-512 tok): profile-weighted prefill prefetch (predict union from W.use before routing sync) â€” offload analogue of prefetch_layer, est âˆ’0.1-0.3 s.
+- P3 (speculative): CPU-lane extension to prefill union â€” RAM-side compute â‰ˆ saved fetch time, likely a wash; only if P1/P2 leave fetch critical.
 
-### P1 A/B result (8192-token prompt, 6× each, chunk sweep)
-- ctrl-a (chunk 2048): 1001.6-1045.4 → median 1032; ctrl-b: 1016.5-1062.1 → median 1056 (drift +2.3%).
-- candidate (chunk 8192): 744.1, 1225.0, 1270.9, 1265.3, 1048.4, 811.4 → median 1137 (+8-10% vs ctrls) — mechanism PROVEN: copied 69.7 → 23.1 GiB, experts 1.55 → 0.6-0.9 s, tier hits 5112→61 (big-chunk pass evicts tier), but **variance ±25% disqualifies clean accept**; suspected CPU-lane contention at prefill (629 waits seen in ctrl).
-- Isolation arms DONE (sh_203a8fed0001auMXEG68iiV75q): **lane OFF does NOT fix the variance — chunk 8192 itself is the problem.**
-  - n2048 (chunk 2048, lane off): 1059.9/1059.8/1059.2/1024.5/1008.9/1017.6 → median ~1021, ±2.5% tight. Lane neutral at prefill/2048 (≈ lane-on ctrls 1032/1056).
-  - n8192 (chunk 8192, lane off): 818.7/747.6/758.7/754.9/840.5/1181.8 → median ~789, ±25% persists.
-  - **Structural find**: chunk 8192 collapses the tier to 32 experts / 0.1 GiB (vs 488 / 1.9 GiB) — chunk-scaled activation+KV buffers eat ~1.8 GiB of fr. Lane-on 8192 looked better (1137) only because the CPU lane covers the collapsed tier.
-  - **Fetch dedup is real but compute-bound wall**: 23.1 vs 69.7 GiB copied, experts 0.6-1.2 s of 7-11 s total — long-prompt prefill is dense+attention compute-bound; saved fetch doesn't reach the wall clock.
+### P1 A/B result (8192-token prompt, 6Ã— each, chunk sweep)
+- ctrl-a (chunk 2048): 1001.6-1045.4 â†’ median 1032; ctrl-b: 1016.5-1062.1 â†’ median 1056 (drift +2.3%).
+- candidate (chunk 8192): 744.1, 1225.0, 1270.9, 1265.3, 1048.4, 811.4 â†’ median 1137 (+8-10% vs ctrls) â€” mechanism PROVEN: copied 69.7 â†’ 23.1 GiB, experts 1.55 â†’ 0.6-0.9 s, tier hits 5112â†’61 (big-chunk pass evicts tier), but **variance Â±25% disqualifies clean accept**; suspected CPU-lane contention at prefill (629 waits seen in ctrl).
+- Isolation arms DONE (sh_203a8fed0001auMXEG68iiV75q): **lane OFF does NOT fix the variance â€” chunk 8192 itself is the problem.**
+  - n2048 (chunk 2048, lane off): 1059.9/1059.8/1059.2/1024.5/1008.9/1017.6 â†’ median ~1021, Â±2.5% tight. Lane neutral at prefill/2048 (â‰ˆ lane-on ctrls 1032/1056).
+  - n8192 (chunk 8192, lane off): 818.7/747.6/758.7/754.9/840.5/1181.8 â†’ median ~789, Â±25% persists.
+  - **Structural find**: chunk 8192 collapses the tier to 32 experts / 0.1 GiB (vs 488 / 1.9 GiB) â€” chunk-scaled activation+KV buffers eat ~1.8 GiB of fr. Lane-on 8192 looked better (1137) only because the CPU lane covers the collapsed tier.
+  - **Fetch dedup is real but compute-bound wall**: 23.1 vs 69.7 GiB copied, experts 0.6-1.2 s of 7-11 s total â€” long-prompt prefill is dense+attention compute-bound; saved fetch doesn't reach the wall clock.
   - Chunk 8192 REJECTED at lane-off (789 vs 1021). Middle arm chunk 4096 (2 fetch passes, ~half the tier shrink) benched before final P1 verdict.
 
-### P1 FINAL VERDICT — chunk lever REJECTED for live config (prefill/decode tradeoff)
+### P1 FINAL VERDICT â€” chunk lever REJECTED for live config (prefill/decode tradeoff)
 
-### P2 RESULT — REJECTED (2026-11-22)
+### P2 RESULT â€” REJECTED (2026-11-22)
 
-IK2_PF_OFF implemented (ik2_main.cu only: g_pf_off/g_pf_n/g_pf_next_l :717-727, staged-slot consume :2008-2026, layer-ahead prefetch round :2033-2064, ring raise IK2_PF_SLOTS default 32 at :5810-5817). Default-off byte-identical to pre-df exe ✔ (40-token greedy). ON-mode results kill the lever:
+IK2_PF_OFF implemented (ik2_main.cu only: g_pf_off/g_pf_n/g_pf_next_l :717-727, staged-slot consume :2008-2026, layer-ahead prefetch round :2033-2064, ring raise IK2_PF_SLOTS default 32 at :5810-5817). Default-off byte-identical to pre-df exe âœ” (40-token greedy). ON-mode results kill the lever:
 
-- 22-token: 34.5 vs 40.5 tok/s off (−15%); copied 10.0 vs 6.3 GiB (+59%, stats: 1152 copies, 65.4% wasted).
-- 512-token: 433.2 vs 449.0 (−3.5%); 17.1 vs 15.8 GiB.
-- Decode regression: 27.0 vs 28.6 (−5.6%) — 32-slot ring took ~0.6 GiB from the tier (356 vs 440 slots).
-- ON coherence FAILS at --gen 64 (text prefix diverges from drafting-off run) — staged-slot reuse hazard in core-layer repeat visits; not shippable even if speed had worked.
+- 22-token: 34.5 vs 40.5 tok/s off (âˆ’15%); copied 10.0 vs 6.3 GiB (+59%, stats: 1152 copies, 65.4% wasted).
+- 512-token: 433.2 vs 449.0 (âˆ’3.5%); 17.1 vs 15.8 GiB.
+- Decode regression: 27.0 vs 28.6 (âˆ’5.6%) â€” 32-slot ring took ~0.6 GiB from the tier (356 vs 440 slots).
+- ON coherence FAILS at --gen 64 (text prefix diverges from drafting-off run) â€” staged-slot reuse hazard in core-layer repeat visits; not shippable even if speed had worked.
 
-Why the max(fetch, compute) model was wrong: the 16-slot ring already pipelines a visit's fetch against its expert GEMMs — link idle is only the inter-visit gap (~4.4 of 11.5 ms/visit at T=22 ≈ ≤4% of prompt wall). Staged bytes are waste at chunk scale (union ≈ all experts; lowest-id choice is a bad pick proxy). The prefetch pays for staging out of the tier it tries to save. If ever revisited: no ring growth (stage ≤ st.n−8), rank by W.use, strict re-resolve rule — ceiling remains the inter-visit gap; not worth a round.
+Why the max(fetch, compute) model was wrong: the 16-slot ring already pipelines a visit's fetch against its expert GEMMs â€” link idle is only the inter-visit gap (~4.4 of 11.5 ms/visit at T=22 â‰ˆ â‰¤4% of prompt wall). Staged bytes are waste at chunk scale (union â‰ˆ all experts; lowest-id choice is a bad pick proxy). The prefetch pays for staging out of the tier it tries to save. If ever revisited: no ring growth (stage â‰¤ st.nâˆ’8), rank by W.use, strict re-resolve rule â€” ceiling remains the inter-visit gap; not worth a round.
 
 Verdict: IK2_PF_OFF stays default-off (inert). No config change. P1 chunk lever remains CLI-only conditional. Prefill phase closes at baseline: 22-tok 42-44 / 512-tok 457 / 2048-tok ~1011 / 8K ~1045 tok/s; long-prompt prefill is dense+attention compute-bound (34 TFLOPS effective), short-prompt is single-fetch-pass bound. P3 (CPU-lane prefill extension) dead per compute-bound wall.
 
 ## P2 (2026-11-22, dispatched): layer-ahead prefill prefetch (IK2_PF_OFF)
 
-Rationale: at chunk scale the per-layer pick union ≈ ALL experts (T×K=176 picks vs E=128 at T=22) → layer l+1's non-tier experts are needed with near-certainty; overlap fetch(l+1) with compute(l). Exec prefill serializes route→sync→fetch→compute per visit today (22-tok: 0.34 s fetch of 0.55 s; 512-tok: 15.8 GiB of 1.12 s). Est 22-tok 42-44 → 55+ tok/s, 512-tok 457 → 600+ (toward max(fetch, compute)). Dispatched to fixer (same session as E5-B/E6/E9/E10 machinery): env IK2_PF_OFF default 0 byte-identical; prefill branch only; ring/tag/used consume-don't-recopy; ring may be raised when ON (env-gated alloc); CPU-lane double-compute exclusion; gates = default-off byte-identical, prefill spots (22-tok vs 42-44, 512-tok via @prefill-tokens-512.txt vs 457), decode spot vs 29.7, no deaths, copied-GiB not 2×, ON-only stats line. Orchestrator A/Bs after.
+Rationale: at chunk scale the per-layer pick union â‰ˆ ALL experts (TÃ—K=176 picks vs E=128 at T=22) â†’ layer l+1's non-tier experts are needed with near-certainty; overlap fetch(l+1) with compute(l). Exec prefill serializes routeâ†’syncâ†’fetchâ†’compute per visit today (22-tok: 0.34 s fetch of 0.55 s; 512-tok: 15.8 GiB of 1.12 s). Est 22-tok 42-44 â†’ 55+ tok/s, 512-tok 457 â†’ 600+ (toward max(fetch, compute)). Dispatched to fixer (same session as E5-B/E6/E9/E10 machinery): env IK2_PF_OFF default 0 byte-identical; prefill branch only; ring/tag/used consume-don't-recopy; ring may be raised when ON (env-gated alloc); CPU-lane double-compute exclusion; gates = default-off byte-identical, prefill spots (22-tok vs 42-44, 512-tok via @prefill-tokens-512.txt vs 457), decode spot vs 29.7, no deaths, copied-GiB not 2Ã—, ON-only stats line. Orchestrator A/Bs after.
 
-- Chunk 4096 prefill A/B (8192-token prompt, lane on, all 6× arms): fresh ctrl 1044.5 (1020-1060), candidate arms 1318.7 + 1320.3 (1252-1332, ±3%) → +26% prefill, mechanism confirmed (40.5 vs 69.7 GiB, 2 passes vs 4, tier 1.0 GiB intact).
-- BUT decode A/B (interleaved ctrl/c4096/ctrl, 3× each, gen 256): ctrl 30.14/29.81, c4096 **26.37** (−12.5%) — `--chunk` scales activation buffers at INIT, permanently shrinking the tier (250 slots vs 488) for every request, including short-prompt decode. Cache hit rate 67.7% → 51.8%.
+- Chunk 4096 prefill A/B (8192-token prompt, lane on, all 6Ã— arms): fresh ctrl 1044.5 (1020-1060), candidate arms 1318.7 + 1320.3 (1252-1332, Â±3%) â†’ +26% prefill, mechanism confirmed (40.5 vs 69.7 GiB, 2 passes vs 4, tier 1.0 GiB intact).
+- BUT decode A/B (interleaved ctrl/c4096/ctrl, 3Ã— each, gen 256): ctrl 30.14/29.81, c4096 **26.37** (âˆ’12.5%) â€” `--chunk` scales activation buffers at INIT, permanently shrinking the tier (250 slots vs 488) for every request, including short-prompt decode. Cache hit rate 67.7% â†’ 51.8%.
 - Decision: decode is the primary metric; global chunk change = net loss for chat workloads. NO live-config change. CLI-only conditional lever: `--chunk 4096` for one-shot long-document ingestion runs (~1320 vs ~1045 tok/s at 8K prompts).
-- Chunk 8192 stays REJECTED (tier collapse to 32 slots, ±25% variance, slower lane-off).
+- Chunk 8192 stays REJECTED (tier collapse to 32 slots, Â±25% variance, slower lane-off).
 
 ### E10 width probe (2026-11-22): drafter-precision levers (user proposals) closed
 
-User proposed (a) quantized MTP drafter (Q3_K) to shrink resident cost, (b) DFlash drafter, same logic. Probe: 16K ctx, live decode env + IK2_DRAFT_OFF=1, mtp.safetensors, --gen 256 ×2 per width (log e10-width-probe.log):
-- Width 2: 1.56-1.59 tok/step, drafting 4.6-5.2 ms, verify 85-89 ms → 17.0-17.4 tok/s. Width 3: 1.83 tok/step, verify 105 ms → 16.7 tok/s. (Width 4 earlier: 1.95 tok/step, 127 ms → 14.7.)
-- Acceptance ~0.30 at EVERY width (w2 histogram 64 96 = 96/160 steps accepted 1 of 2). Not width-limited — it is the drafter↔Q3-target rejection rate on natural text.
-- Arithmetic: at w2, even a zero-cost perfect drafter gives 3 tok / ~90 ms ≈ 33 tok/s = break-even vs drafting-off 33.7 (16K). Break-even needs acceptance ~0.65; measured 0.30.
-- Verdict (a) quantized MTP drafter: NEGATIVE — drafter is 4-5% of step cost; quantization can only lower acceptance (noise alignment explains ≤ a few points of the 70% rejections); ceiling even at perfection is break-even. Not built.
-- Verdict (b) DFlash: N/A — DFlash2 is Anbeeld's GLM-5.3-only drafter (CHANGELOG: upstream measured MTP faster everywhere); no Inkling-2-Mini drafter exists.
-- Verdict (c) DSpark (user follow-up, 2026-11-22, pointing at unsloth/Inkling-2-Mini-GGUF `dspark/`): **SAME DRAFTER ALREADY TESTED.** Per unsloth's dspark README: "DSpark drafter modules converted from Inkling 2 Mini's own 3-layer block drafter (`mtp.safetensors`, block size 8)" — a GGUF format conversion of the identical weights for llama.cpp (`--spec-type draft-dspark`); maya-ik2 loads the original safetensors directly (ik2_draft.hpp: "maya-ik2's drafter: Inkling 2's DSpark draft model (the official checkpoint's…)", borrows target LM head, taps looped layers — same design llama.cpp uses). The width probe above therefore measured DSpark at its best precision (BF16 source): acceptance ~0.30 at every width. The repo's Q8_0 conversion (worst 0.62% RMSE on projections) can only match or lower it. Lever closed without new work.
-- Side observation: at 16K ctx the drafter fits fine (0.96 GiB resident + tier 494/2.0 GiB intact) — the 131K capacity wall is separate and moot.
+User proposed (a) quantized MTP drafter (Q3_K) to shrink resident cost, (b) DFlash drafter, same logic. Probe: 16K ctx, live decode env + IK2_DRAFT_OFF=1, mtp.safetensors, --gen 256 Ã—2 per width (log e10-width-probe.log):
+- Width 2: 1.56-1.59 tok/step, drafting 4.6-5.2 ms, verify 85-89 ms â†’ 17.0-17.4 tok/s. Width 3: 1.83 tok/step, verify 105 ms â†’ 16.7 tok/s. (Width 4 earlier: 1.95 tok/step, 127 ms â†’ 14.7.)
+- Acceptance ~0.30 at EVERY width (w2 histogram 64 96 = 96/160 steps accepted 1 of 2). Not width-limited â€” it is the drafterâ†”Q3-target rejection rate on natural text.
+- Arithmetic: at w2, even a zero-cost perfect drafter gives 3 tok / ~90 ms â‰ˆ 33 tok/s = break-even vs drafting-off 33.7 (16K). Break-even needs acceptance ~0.65; measured 0.30.
+- Verdict (a) quantized MTP drafter: NEGATIVE â€” drafter is 4-5% of step cost; quantization can only lower acceptance (noise alignment explains â‰¤ a few points of the 70% rejections); ceiling even at perfection is break-even. Not built.
+- Verdict (b) DFlash: N/A â€” DFlash2 is Anbeeld's GLM-5.3-only drafter (CHANGELOG: upstream measured MTP faster everywhere); no Inkling-2-Mini drafter exists.
+- Verdict (c) DSpark (user follow-up, 2026-11-22, pointing at unsloth/Inkling-2-Mini-GGUF `dspark/`): **SAME DRAFTER ALREADY TESTED.** Per unsloth's dspark README: "DSpark drafter modules converted from Inkling 2 Mini's own 3-layer block drafter (`mtp.safetensors`, block size 8)" â€” a GGUF format conversion of the identical weights for llama.cpp (`--spec-type draft-dspark`); maya-ik2 loads the original safetensors directly (ik2_draft.hpp: "maya-ik2's drafter: Inkling 2's DSpark draft model (the official checkpoint'sâ€¦)", borrows target LM head, taps looped layers â€” same design llama.cpp uses). The width probe above therefore measured DSpark at its best precision (BF16 source): acceptance ~0.30 at every width. The repo's Q8_0 conversion (worst 0.62% RMSE on projections) can only match or lower it. Lever closed without new work.
+- Side observation: at 16K ctx the drafter fits fine (0.96 GiB resident + tier 494/2.0 GiB intact) â€” the 131K capacity wall is separate and moot.
 
-### E10 RESULT — REJECTED (lever does not pay; abort rule fired, code stays default-off)
+### E10 RESULT â€” REJECTED (lever does not pay; abort rule fired, code stays default-off)
 
-Fixer round-1 delivered a mechanically complete port (`IK2_DRAFT_OFF`, default 0 byte-identical: 40-token greedy vs pre-df exe ✔). Spot-checked myself: spec_loop gate :6765 (drafter + g_fast||g_draft_off, loaded-but-unusable drafter decodes plainly) and floor-fits-budget guard :966-977 (NOTE + g_draft_off=false + floor back to 8).
+Fixer round-1 delivered a mechanically complete port (`IK2_DRAFT_OFF`, default 0 byte-identical: 40-token greedy vs pre-df exe âœ”). Spot-checked myself: spec_loop gate :6765 (drafter + g_fast||g_draft_off, loaded-but-unusable drafter decodes plainly) and floor-fits-budget guard :966-977 (NOTE + g_draft_off=false + floor back to 8).
 
-- **Acceptance 0.32 per drafted token** (abort threshold 0.4): 65 windows, 1.95 tok/step, accepted histogram 30/15/12/8/0 (of 4 drafts) — real acceptances, healthy shape, but low.
-- **Window byte cost ~3× a token's picks-union** (worse than the 1.5-2× prefill-overlap estimate): drafting 5.6 ms + verifying 127 ms/step → **14.74 vs 33.70 tok/s** (16K ctx, width 4) = 2.3× SLOWER.
-- **At the live 131K ctx the drafter cannot run at all**: drafter 1.22 GiB + FP16 head copy 0.92 + KV fp8 2.23 + dense 0.9 → tier budget 0.00 GiB → NOTE fallback to plain decode (9.02 tok/s spot, 32-slot tier). Head copy added at :5585-5590 (offload layout keeps GGUF-block head).
+- **Acceptance 0.32 per drafted token** (abort threshold 0.4): 65 windows, 1.95 tok/step, accepted histogram 30/15/12/8/0 (of 4 drafts) â€” real acceptances, healthy shape, but low.
+- **Window byte cost ~3Ã— a token's picks-union** (worse than the 1.5-2Ã— prefill-overlap estimate): drafting 5.6 ms + verifying 127 ms/step â†’ **14.74 vs 33.70 tok/s** (16K ctx, width 4) = 2.3Ã— SLOWER.
+- **At the live 131K ctx the drafter cannot run at all**: drafter 1.22 GiB + FP16 head copy 0.92 + KV fp8 2.23 + dense 0.9 â†’ tier budget 0.00 GiB â†’ NOTE fallback to plain decode (9.02 tok/s spot, 32-slot tier). Head copy added at :5585-5590 (offload layout keeps GGUF-block head).
 - Divergence at 16K: coherent, prefix path diverges from plain greedy as disclosed (T>1 numerics ~1e-5).
-- **Future revisit path (recorded, not done)**: (1) avoid the 0.92 GiB FP16 head copy (fold from GGUF blocks in place), (2) cut window byte cost (pick union ~3× a token's). Acceptance must reach ~0.6+ AND window cost ~1.5× before drafting pays on 8 GB. Resident-path drafting (24+ GB card) remains the clean unlock.
+- **Future revisit path (recorded, not done)**: (1) avoid the 0.92 GiB FP16 head copy (fold from GGUF blocks in place), (2) cut window byte cost (pick union ~3Ã— a token's). Acceptance must reach ~0.6+ AND window cost ~1.5Ã— before drafting pays on 8 GB. Resident-path drafting (24+ GB card) remains the clean unlock.
 
 ## E10 (2026-11-22, dispatched): MTP drafting on the offload path (IK2_DRAFT_OFF)
 
-User question: give away expert slots to run mtp speculative drafting? Resident gate blocks it (:5041 — drafting needs every expert in VRAM), but a port is feasible: exec offload branch already handles T>1 (prefill), adjacent-position pick overlap measured high (prefill 386 vs decode 1135 MiB/token), host-path syncs amortize per STEP. Est +30-60% if MTP acceptance 0.6-0.75; drafter resident 0.64 GiB → tier auto-shrinks (~-4-6% base). Risks: acceptance on Q3 target unknown (E5-B lesson: intra-token prediction weak — but MTP is the model predicting itself); T>1 numerics ~1e-5 off (engine warns at :2851) → greedy may occasionally diverge, disclosed not hidden; same-visit slot pinning S=T·K (pool floor 8 may need drafting-only raise).
+User question: give away expert slots to run mtp speculative drafting? Resident gate blocks it (:5041 â€” drafting needs every expert in VRAM), but a port is feasible: exec offload branch already handles T>1 (prefill), adjacent-position pick overlap measured high (prefill 386 vs decode 1135 MiB/token), host-path syncs amortize per STEP. Est +30-60% if MTP acceptance 0.6-0.75; drafter resident 0.64 GiB â†’ tier auto-shrinks (~-4-6% base). Risks: acceptance on Q3 target unknown (E5-B lesson: intra-token prediction weak â€” but MTP is the model predicting itself); T>1 numerics ~1e-5 off (engine warns at :2851) â†’ greedy may occasionally diverge, disclosed not hidden; same-visit slot pinning S=TÂ·K (pool floor 8 may need drafting-only raise).
 
-Dispatched: env IK2_DRAFT_OFF=1 gates drafter load (before tier budget) + verify window through exec offload branch + taps wiring + SpecCtl reuse. Gates: default-off byte-identical; ON run reports acceptance — if <0.4/drafted token the lever dies cheap (code stays default-off). Orchestrator A/B after.
+Dispatched: env IK2_DRAFT_OFF=1 gates drafter load (before tier budget) + verify window through exec offload branch + taps wiring + SpecCtl reuse. Gates: default-off byte-identical; ON run reports acceptance â€” if <0.4/drafted token the lever dies cheap (code stays default-off). Orchestrator A/B after.
 
-### E9 A/B results (7 arms, bench-e9.ps1, 6× --gen 256 @131K, medians)
+### E9 A/B results (7 arms, bench-e9.ps1, 6Ã— --gen 256 @131K, medians)
 
-- Q3 ctrl-a 23.49 / ctrl-b 24.05 (lane off); **Q3 f05 (adaptive cap 0.5) 29.70** — +23-27% over controls, split held at cap; queue 0.34-0.60 ms vs link 0.59-1.05 ms → CPU lane has slack at cap 0.5 → extra arms q3-f075/q3-f09 launched to see if EMA finds a better share above 0.5 (static 0.75 collapsed to 22.18 in E6; adaptive should back off).
-- Q4M ctrl 21.52/21.53 (131K CLEAN — pool-floor fix verified in anger); **Q4M f05 28.12 (link-bound at cap); Q4M f075 28.55** — EMA settled 0.59-0.75 exactly at queue/link balance → adaptive split works as designed.
-- Model-swap verdict pending q3-f075/f09: Q3 f05 29.70 vs Q4M f075 28.55 → Q3 leads decode by ~4% (Q4M quality advantage stands, user's rule was swap-only-if-decodes-wins).
+- Q3 ctrl-a 23.49 / ctrl-b 24.05 (lane off); **Q3 f05 (adaptive cap 0.5) 29.70** â€” +23-27% over controls, split held at cap; queue 0.34-0.60 ms vs link 0.59-1.05 ms â†’ CPU lane has slack at cap 0.5 â†’ extra arms q3-f075/q3-f09 launched to see if EMA finds a better share above 0.5 (static 0.75 collapsed to 22.18 in E6; adaptive should back off).
+- Q4M ctrl 21.52/21.53 (131K CLEAN â€” pool-floor fix verified in anger); **Q4M f05 28.12 (link-bound at cap); Q4M f075 28.55** â€” EMA settled 0.59-0.75 exactly at queue/link balance â†’ adaptive split works as designed.
+- Model-swap verdict pending q3-f075/f09: Q3 f05 29.70 vs Q4M f075 28.55 â†’ Q3 leads decode by ~4% (Q4M quality advantage stands, user's rule was swap-only-if-decodes-wins).
 
 ### E9 VERDICT (2026-11-22)
 
-- **Extra arms**: q3-f075 median **29.45** (EMA 0.50-0.68), q3-f09 median **29.47** (EMA 0.55-0.73) — all Q3 caps 0.5/0.75/0.9 within ±1.3% of each other; **static 0.75 collapse (22.18) is gone** — adaptive split delivers robustness, not speed. Live config keeps IK2_CPU_FRAC=0.5 (best arm 29.70, lowest thread pressure under desktop load).
-- **Lever 1 (hand AVX2 kernels): NEGATIVE** — ggml auto-vectorized loop already at parity; left unwired behind IK2_CPU_BENCH=1.
-- **Lever 5 (Q4_K_M): NO SWAP** — Q4M best 28.55 vs Q3 29.70 (−4%); per user rule swap only if decode wins. Q4_K_M stays downloaded+verified on disk; slot-death fix (pool floor 8) makes ANY Q4 usable at full context. Q4_K_M = quality-first option (+~1 GB VRAM/RAM, −4% decode).
+- **Extra arms**: q3-f075 median **29.45** (EMA 0.50-0.68), q3-f09 median **29.47** (EMA 0.55-0.73) â€” all Q3 caps 0.5/0.75/0.9 within Â±1.3% of each other; **static 0.75 collapse (22.18) is gone** â€” adaptive split delivers robustness, not speed. Live config keeps IK2_CPU_FRAC=0.5 (best arm 29.70, lowest thread pressure under desktop load).
+- **Lever 1 (hand AVX2 kernels): NEGATIVE** â€” ggml auto-vectorized loop already at parity; left unwired behind IK2_CPU_BENCH=1.
+- **Lever 5 (Q4_K_M): NO SWAP** â€” Q4M best 28.55 vs Q3 29.70 (âˆ’4%); per user rule swap only if decode wins. Q4_K_M stays downloaded+verified on disk; slot-death fix (pool floor 8) makes ANY Q4 usable at full context. Q4_K_M = quality-first option (+~1 GB VRAM/RAM, âˆ’4% decode).
 - Net live-config change from E9: **none** (same env, same model). Session best remains ~29.5-30.1 CLI decode.
 - Remaining ranked levers: thread-budget knob (deferred by user), live-profile swap (deferred; file exists), RAM XMP/3600 (+6-12%, BIOS-side), 12+ GB card (ceiling breaker).
 
 ## E9 (2026-11-22, dispatched): Q4@131K slot-death fix + CPU-lane round-2 (user-greenlit)
 
-## E9 round-1 (fixer): Task A pool-floor fix + Task B lane round-2 — all gates green, A/B launched
+## E9 round-1 (fixer): Task A pool-floor fix + Task B lane round-2 â€” all gates green, A/B launched
 
-### Task A — Q4@131K slot-death ROOT CAUSE + fix
-- Cause: EC::init tier_only sizing (pmin=0) left pool 1 = ONE slot for 4 layers (Q4_K_XL@131K); a visit pins up to S=T·K=8 slots of its pool at the same tick; evict skips used>=t → second same-visit miss deadlocks (`no slot free`). Not the staging ring.
-- Fix (ik2_main.cu): kPoolFloor=8 at :952-958 (every pool keeps ≥8 slots; value-based sizing fills the rest); lazy-copy retry 2→6 passes (:867-876); die prints pool diagnostics (:890-900). Q3 pools already ≥8 → sizing byte-for-byte unchanged.
-- Gates: Q4_K_XL@131K host path 3× gen-256: exit 0, identical output, 19.63/19.59/19.73 tok/s coherent (no frac). Q3@131K spot unchanged (23.06 @room256 / 23.53 @room64).
+### Task A â€” Q4@131K slot-death ROOT CAUSE + fix
+- Cause: EC::init tier_only sizing (pmin=0) left pool 1 = ONE slot for 4 layers (Q4_K_XL@131K); a visit pins up to S=TÂ·K=8 slots of its pool at the same tick; evict skips used>=t â†’ second same-visit miss deadlocks (`no slot free`). Not the staging ring.
+- Fix (ik2_main.cu): kPoolFloor=8 at :952-958 (every pool keeps â‰¥8 slots; value-based sizing fills the rest); lazy-copy retry 2â†’6 passes (:867-876); die prints pool diagnostics (:890-900). Q3 pools already â‰¥8 â†’ sizing byte-for-byte unchanged.
+- Gates: Q4_K_XL@131K host path 3Ã— gen-256: exit 0, identical output, 19.63/19.59/19.73 tok/s coherent (no frac). Q3@131K spot unchanged (23.06 @room256 / 23.53 @room64).
 
-### Task B — lane round-2
-- Type mix on Q3 frac 0.5: nvfp4 55.5%, iq3_xxs 17.0%, iq2_s 11.5%, iq3_s 7.9%, q3_K 4.3%, iq2_xs 3.8% → NVFP4 dominates; ggml's nvfp4 dot auto-vectorizes, hand AVX2 kernel (src/kernels/cpu/ik2_rows_avx2.cpp, selftest 7.9e-8) NOT faster → NOT wired (honest negative; reachable via IK2_CPU_BENCH=1 selftest only).
-- Threads: 11 workers (SMT all) = 17.1-23.9 tok/s vs 7 workers = 28.4 → default threads-1 workers; `--threads N` sweeps.
-- Adaptive split: g_cpu_share starts at IK2_CPU_FRAC cap, EMA feedback (over>1.35 → −0.05 floor 0.1; over<1.05 → +0.02 ceiling cap) at :3902-3910; n_cpu = clamp(round(share·n_miss), 0, cap). Stats line: `cpu lane split: … queue X ms against Y ms of the link`. Deterministic, not byte-identical when ON.
-- Gates: default-off byte-identical vs pre-df exe ✔; Q3 frac 0.5: 28.10 tok/s single (off 23.53), split held at cap (CPU 0.46 ms < link 1.00 ms); Q4_K_XL frac 0.5 gen 128: 26.92 tok/s, at balance point (1.22 vs 1.16 ms) ✔.
+### Task B â€” lane round-2
+- Type mix on Q3 frac 0.5: nvfp4 55.5%, iq3_xxs 17.0%, iq2_s 11.5%, iq3_s 7.9%, q3_K 4.3%, iq2_xs 3.8% â†’ NVFP4 dominates; ggml's nvfp4 dot auto-vectorizes, hand AVX2 kernel (src/kernels/cpu/ik2_rows_avx2.cpp, selftest 7.9e-8) NOT faster â†’ NOT wired (honest negative; reachable via IK2_CPU_BENCH=1 selftest only).
+- Threads: 11 workers (SMT all) = 17.1-23.9 tok/s vs 7 workers = 28.4 â†’ default threads-1 workers; `--threads N` sweeps.
+- Adaptive split: g_cpu_share starts at IK2_CPU_FRAC cap, EMA feedback (over>1.35 â†’ âˆ’0.05 floor 0.1; over<1.05 â†’ +0.02 ceiling cap) at :3902-3910; n_cpu = clamp(round(shareÂ·n_miss), 0, cap). Stats line: `cpu lane split: â€¦ queue X ms against Y ms of the link`. Deterministic, not byte-identical when ON.
+- Gates: default-off byte-identical vs pre-df exe âœ”; Q3 frac 0.5: 28.10 tok/s single (off 23.53), split held at cap (CPU 0.46 ms < link 1.00 ms); Q4_K_XL frac 0.5 gen 128: 26.92 tok/s, at balance point (1.22 vs 1.16 ms) âœ”.
 
 ### Q4_K_M downloaded + verified
-- Inkling-2-Mini-UD-Q4_K_M.gguf 16,610,544,328 B, sha256 F90C5A4D…F3CDF7E1 = HF LFS pin (ledger row). Type mix all-supported (F32 508, Q8_0 150, BF16 32, NVFP4 40, Q5_K 4) — Q8_0/NVFP4-heavy → CPU dots ~2× Q3_K.
+- Inkling-2-Mini-UD-Q4_K_M.gguf 16,610,544,328 B, sha256 F90C5A4Dâ€¦F3CDF7E1 = HF LFS pin (ledger row). Type mix all-supported (F32 508, Q8_0 150, BF16 32, NVFP4 40, Q5_K 4) â€” Q8_0/NVFP4-heavy â†’ CPU dots ~2Ã— Q3_K.
 
 ### A/B IN FLIGHT (sh_203679f4f0014mUUfFXYTrtvSG, bench-e9.ps1 param Model/Frac/Tag, env room64+POP_OUT+natural profile)
-Arms: Q3 ctrl-a / Q3 f05 / Q3 ctrl-b / Q4M ctrl-a / Q4M f05 / Q4M f075 / Q4M ctrl-b; 6× gen 256 each. Acceptance: Q3 f05 vs E8 static 30.14 (same-session ctrls anchor); Q4M arms vs Q3 best → model-swap decision.
+Arms: Q3 ctrl-a / Q3 f05 / Q3 ctrl-b / Q4M ctrl-a / Q4M f05 / Q4M f075 / Q4M ctrl-b; 6Ã— gen 256 each. Acceptance: Q3 f05 vs E8 static 30.14 (same-session ctrls anchor); Q4M arms vs Q3 best â†’ model-swap decision.
 Two sequential tasks to the E6 fixer session (same code area, no parallel writers):
-- **Task A (bug fix, first)**: UD-Q4_K_XL@131072 dies `expert cache: no slot free` on host path (pre-existing, reproducible on pristine exe; works at 8192 ctx; tier ~394 slots). Same class as the original junk-token deadlock: eviction (:860-876) dies when a burst of misses in a starved pool finds no free slot while staging entries are busy. Fix = graceful degradation (bounded backoff / staging steal / pool minimums), gates: Q4@131K 3× natural bench no-death, Q3@131K unchanged spot ~30.
-- **Task B (performance)**: (1) hand-tuned AVX2 dequant-dot for the dominant Q3_K_XL expert types (batched dequant + FMA, ref 9.78 GB/s ggml baseline; selftests vs scalar decode_value), (2) verify 12-thread SMT pool (+35% probe), (3) dynamic queue-aware CPU/GPU split replacing static ceil(frac×n_miss) — IK2_CPU_FRAC becomes master enable + max-share cap; motivation: static 0.75 collapsed (22.18, 0.61 ms/visit) so the true balance point needs adaptive scheduling; CPU lane is co-critical at 0.5 (310 MiB/token ≈ token wall), every CPU GB/s buys tok/s until GPU-bus cap ~42.
-- Gates: default-off byte-identical; frac 0.5 coherent on Q3 AND (post-A) Q4 @131K; no A/B by fixer — orchestrator benches: Q3 curve re-sweep (0.5/0.75/0.9) with new kernels, then Q4_K_M evaluation.
-- Q4_K_M download started in parallel (background curl, sha256 to verify vs HF LFS pin; 16.6 GB → Maya-data models dir). Q4_K_M promise: Q8_0/NVFP4-heavy types dot ~2× faster on CPU (probe: Q4_K ~20 GB/s vs Q3_K 9.78) → CPU lane ceiling ~2×; possibly higher quality than Q3_K_XL. Was REJECTED earlier only as unrunnable (unsupported types) — now runnable after the E6 kernels exist.
+- **Task A (bug fix, first)**: UD-Q4_K_XL@131072 dies `expert cache: no slot free` on host path (pre-existing, reproducible on pristine exe; works at 8192 ctx; tier ~394 slots). Same class as the original junk-token deadlock: eviction (:860-876) dies when a burst of misses in a starved pool finds no free slot while staging entries are busy. Fix = graceful degradation (bounded backoff / staging steal / pool minimums), gates: Q4@131K 3Ã— natural bench no-death, Q3@131K unchanged spot ~30.
+- **Task B (performance)**: (1) hand-tuned AVX2 dequant-dot for the dominant Q3_K_XL expert types (batched dequant + FMA, ref 9.78 GB/s ggml baseline; selftests vs scalar decode_value), (2) verify 12-thread SMT pool (+35% probe), (3) dynamic queue-aware CPU/GPU split replacing static ceil(fracÃ—n_miss) â€” IK2_CPU_FRAC becomes master enable + max-share cap; motivation: static 0.75 collapsed (22.18, 0.61 ms/visit) so the true balance point needs adaptive scheduling; CPU lane is co-critical at 0.5 (310 MiB/token â‰ˆ token wall), every CPU GB/s buys tok/s until GPU-bus cap ~42.
+- Gates: default-off byte-identical; frac 0.5 coherent on Q3 AND (post-A) Q4 @131K; no A/B by fixer â€” orchestrator benches: Q3 curve re-sweep (0.5/0.75/0.9) with new kernels, then Q4_K_M evaluation.
+- Q4_K_M download started in parallel (background curl, sha256 to verify vs HF LFS pin; 16.6 GB â†’ Maya-data models dir). Q4_K_M promise: Q8_0/NVFP4-heavy types dot ~2Ã— faster on CPU (probe: Q4_K ~20 GB/s vs Q3_K 9.78) â†’ CPU lane ceiling ~2Ã—; possibly higher quality than Q3_K_XL. Was REJECTED earlier only as unrunnable (unsupported types) â€” now runnable after the E6 kernels exist.
 
 
 Engine: maya-ik2 (project-maya, Windows port, Q3 kernel extension in working tree).
@@ -174,95 +174,95 @@ Skill: inference-optimisation. Started 2026-11-22.
 - Metric: c1 decode tok/s (primary); prefill tok/s (secondary).
 - Memory cap: 8 GB VRAM / 32 GB RAM, offload path (experts 11.4 GiB pinned RAM, tier in VRAM, misses over PCIe).
 - Context 131072 must stay.
-- Quality: lossless preferred (KV already fp8 — that trade is already made and stays).
+- Quality: lossless preferred (KV already fp8 â€” that trade is already made and stays).
 - Drafting: N/A (drafting window is resident-VRAM-only; off).
-- One change per experiment; control/candidate/control; ≥6 decode samples, median; accept only if beats both neighbours, no regression >3%.
+- One change per experiment; control/candidate/control; â‰¥6 decode samples, median; accept only if beats both neighbours, no regression >3%.
 
 ## Method
 - Bench = engine CLI: `build\Release\maya-ik2.exe --model <Q3 gguf> --max-context 131072 --tokens "1,2,3,4,5" --gen 256`, env IK2_UNSUPPORTED=1, IK2_KV=fp8, IK2_WARM=data\expert-profile-ik2mini.bin. Prints tok/s per run. Server API (timings.predicted_per_second) as end-user spot check.
 - Serialize all GPU jobs manually (no queue.sh on Windows). Host idle, AC power, no other GPU jobs.
-- Longer gens (≥256) for steady state: short 8-token runs overestimate (36 tok/s) vs server reality (10.5-15 tok/s).
+- Longer gens (â‰¥256) for steady state: short 8-token runs overestimate (36 tok/s) vs server reality (10.5-15 tok/s).
 
 ## Machine inventory
-- RTX 3060 Ti 8 GB (sm_86), PCIe 4.0 x16, 32 GB RAM (experts pinned), AVX2 CPU (no AVX-512, CPU lane NVFP4-only → unusable here).
+- RTX 3060 Ti 8 GB (sm_86), PCIe 4.0 x16, 32 GB RAM (experts pinned), AVX2 CPU (no AVX-512, CPU lane NVFP4-only â†’ unusable here).
 - Current best-known numbers: server 131K ctx: 15.0 tok/s (150-tok gen), 10.5-11 tok/s (741-tok gen), prefill 43.6 tok/s. CLI 40-tok greedy: 28.95 tok/s.
 
 ## Experiments
 
-### 2026-11-22 — E8 RESULT: IK2_ROOM_MB 256 → 64 ACCEPTED
-- ctrl-a(256) median 28.38 (warm-in trend 26.15→29.67) / r64 median **30.14** (488 slots, 1.9 GiB) / r0 median 30.44 (505 slots, 2.0 GiB) / ctrl-b(256) median 29.31.
-- r64 beats both controls +2.8-6.2% (beyond ±1.3% noise). r0 only +1% over r64 (inside candidate noise) for 0.1 GiB that leaves zero VRAM margin under real UI load (user's browser at 7.8/8.0) → r0 rejected; r64 accepted. Tier budget self-adapts (fr measured at init), so heavy-desktop starts get proportionally smaller tiers — safe.
-- Applied to live config (env IK2_ROOM_MB 256→64, json.load valid). New best CLI decode ~30.1 (+88% cumulative from 16.02). Ledger e8 rows + verdict.
+### 2026-11-22 â€” E8 RESULT: IK2_ROOM_MB 256 â†’ 64 ACCEPTED
+- ctrl-a(256) median 28.38 (warm-in trend 26.15â†’29.67) / r64 median **30.14** (488 slots, 1.9 GiB) / r0 median 30.44 (505 slots, 2.0 GiB) / ctrl-b(256) median 29.31.
+- r64 beats both controls +2.8-6.2% (beyond Â±1.3% noise). r0 only +1% over r64 (inside candidate noise) for 0.1 GiB that leaves zero VRAM margin under real UI load (user's browser at 7.8/8.0) â†’ r0 rejected; r64 accepted. Tier budget self-adapts (fr measured at init), so heavy-desktop starts get proportionally smaller tiers â€” safe.
+- Applied to live config (env IK2_ROOM_MB 256â†’64, json.load valid). New best CLI decode ~30.1 (+88% cumulative from 16.02). Ledger e8 rows + verdict.
 - Driver gotcha: .ps1 must be invoked via PowerShell `&`, NOT python.exe (first launch died at SyntaxError, GPU untouched, relaunched sh_20346d464001w87wuYDAgc7g2a).
 
-### 2026-11-22 — E8 (reopened on user request): VRAM headroom reclamation at frac 0.5
-- User reports UI VRAM 7.8/8.0, Task Manager 7.6 — suspected headroom; UI short-prompt decode measured 21.4 tok/s vs our 27.7 API run (gap to diagnose: browser compositing contention / first-request warm-in / short-gen average / prompt-specific routing).
-- Sweep: IK2_ROOM_MB 256(ctrl-a) / 64 / 0 / 256(ctrl-b) at IK2_CPU_FRAC=0.5 + IK2_POP_OUT=1, 6× --gen 256 each, `bench-roomfrac.ps1` → `e8-*.log`.
-- Hypothesis: room 256→0 adds ~0.25 GiB tier (+~7% slots) ≈ +1-2% decode; watch cudaMalloc OOM / slot deaths (desktop apps fluctuate 0.3-1 GiB).
+### 2026-11-22 â€” E8 (reopened on user request): VRAM headroom reclamation at frac 0.5
+- User reports UI VRAM 7.8/8.0, Task Manager 7.6 â€” suspected headroom; UI short-prompt decode measured 21.4 tok/s vs our 27.7 API run (gap to diagnose: browser compositing contention / first-request warm-in / short-gen average / prompt-specific routing).
+- Sweep: IK2_ROOM_MB 256(ctrl-a) / 64 / 0 / 256(ctrl-b) at IK2_CPU_FRAC=0.5 + IK2_POP_OUT=1, 6Ã— --gen 256 each, `bench-roomfrac.ps1` â†’ `e8-*.log`.
+- Hypothesis: room 256â†’0 adds ~0.25 GiB tier (+~7% slots) â‰ˆ +1-2% decode; watch cudaMalloc OOM / slot deaths (desktop apps fluctuate 0.3-1 GiB).
 - Driver gotcha: .ps1 must be invoked via PowerShell `&`, NOT python.exe (first launch died at SyntaxError, GPU untouched, relaunched sh_20346d464001w87wuYDAgc7g2a).
 
-### 2026-11-22 — E0 BASELINE (control)
+### 2026-11-22 â€” E0 BASELINE (control)
 - Prompt: 22 natural tokens (offloading question, IDs in ledger). --gen 256, max-context 131072, env IK2_UNSUPPORTED=1 IK2_KV=fp8 IK2_WARM=profile, default IK2_ROOM_MB=1024.
-- Junk-token prompts (IDs 1-5) DEADLOCK at this tier size (`expert cache: no slot free`, ik2_main.cu:877) — rare-expert pools get 2-4 slots; do NOT bench with junk tokens.
-- Tier: 250 slots / 4 pools / 1.0 GiB (fr≈2.0 GiB minus room 1.0 GiB).
-- Decode (tok/s): 15.97, 16.08, 15.69, 15.96, 16.09, 16.10 → **median 16.02**. Noise ±1.3%.
+- Junk-token prompts (IDs 1-5) DEADLOCK at this tier size (`expert cache: no slot free`, ik2_main.cu:877) â€” rare-expert pools get 2-4 slots; do NOT bench with junk tokens.
+- Tier: 250 slots / 4 pools / 1.0 GiB (frâ‰ˆ2.0 GiB minus room 1.0 GiB).
+- Decode (tok/s): 15.97, 16.08, 15.69, 15.96, 16.09, 16.10 â†’ **median 16.02**. Noise Â±1.3%.
 - Prefill median 41.0 tok/s. Tier 22.4%, staging 2.8%, fetched 74.8% = 1135.1 MiB/token (282.68 GiB/run).
-- Implied effective PCIe ≈ 17.4 GiB/s; fixed overhead ≈ 31 ms/token. All-tier ceiling ≈ 12 tok/s is for zero tier; with tier we're past it.
+- Implied effective PCIe â‰ˆ 17.4 GiB/s; fixed overhead â‰ˆ 31 ms/token. All-tier ceiling â‰ˆ 12 tok/s is for zero tier; with tier we're past it.
 
-### 2026-11-22 — E1 CANDIDATE: IK2_ROOM_MB=256 (tier 1.0 → 1.8 GiB)
-- Result: 438 slots, tier coverage 22.4→**31.5%**, fetch 1135.1→994.7 MiB/token.
-- Decode (tok/s): 17.68, 16.96, 17.63, 17.69, 17.61, 16.79 → **median 17.62** (+10.0% vs 16.02 control).
-- Prefill median 42.05 (42.4, 42.4, 39.1, 42.5, 41.7, 40.4) — no regression.
+### 2026-11-22 â€” E1 CANDIDATE: IK2_ROOM_MB=256 (tier 1.0 â†’ 1.8 GiB)
+- Result: 438 slots, tier coverage 22.4â†’**31.5%**, fetch 1135.1â†’994.7 MiB/token.
+- Decode (tok/s): 17.68, 16.96, 17.63, 17.69, 17.61, 16.79 â†’ **median 17.62** (+10.0% vs 16.02 control).
+- Prefill median 42.05 (42.4, 42.4, 39.1, 42.5, 41.7, 40.4) â€” no regression.
 - No `no slot free`, no OOM. Coverage per slot saturating (top experts already resident).
-- Trailing control (control-tail.log): 15.05, 15.97, 15.88, 16.09, 16.09, 15.88 → median 15.92 (−0.6% vs lead control, within noise; run 1 = cold outlier).
+- Trailing control (control-tail.log): 15.05, 15.97, 15.88, 16.09, 16.09, 15.88 â†’ median 15.92 (âˆ’0.6% vs lead control, within noise; run 1 = cold outlier).
 - **VERDICT: ACCEPT.** 17.62 beats both neighbours ~10%. New best: env + IK2_ROOM_MB=256.
 
-### 2026-11-22 — E1b: decode is ~100% fetch-bound (analysis, from E1 numbers)
-- 1/17.62 s = 56.8 ms/token; fetch 994.7 MiB ÷ 56.8 ms ≈ 17.5 GiB/s. Fixed overhead negligible → every MiB/token cut from fetch is direct tok/s.
-- `IK2_STAGE` ruled out: decode misses copy through per-pool staging ring (ik2_main.cu:1940-1974), default 16 slots/pool ≥ K misses/layer; copies never span tokens (tag memset :1973). More ring = steals tier bytes, no overlap gain.
-- `IK2_PF_P` is a PREFILL lever (prefetch_layer is layer-major chunk prefetch, ik2_main.cu:1746-1778; at decode T=1, threshold 0.999 ~never fires — staging 2.6% is prefill residue).
+### 2026-11-22 â€” E1b: decode is ~100% fetch-bound (analysis, from E1 numbers)
+- 1/17.62 s = 56.8 ms/token; fetch 994.7 MiB Ã· 56.8 ms â‰ˆ 17.5 GiB/s. Fixed overhead negligible â†’ every MiB/token cut from fetch is direct tok/s.
+- `IK2_STAGE` ruled out: decode misses copy through per-pool staging ring (ik2_main.cu:1940-1974), default 16 slots/pool â‰¥ K misses/layer; copies never span tokens (tag memset :1973). More ring = steals tier bytes, no overlap gain.
+- `IK2_PF_P` is a PREFILL lever (prefetch_layer is layer-major chunk prefetch, ik2_main.cu:1746-1778; at decode T=1, threshold 0.999 ~never fires â€” staging 2.6% is prefill residue).
 
-### 2026-11-22 — E2 CANDIDATE: IK2_ROOM_MB=128 (tier 1.8 → 1.9 GiB, 438 → 470 slots)
-- Result: 470 slots, tier coverage 31.5→32.8%, fetch 994.7→977.1 MiB/token. No OOM, no `no slot free`.
-- Decode (tok/s): 17.31, 17.91, 17.71, 17.72, 17.92, 17.74 → **median 17.73** (+0.6% vs E1's 17.62).
-- Prefill median 42.6 — no regression.
-- **VERDICT: REJECT.** +0.6% is inside the ±1.3% noise band and coverage-per-slot is saturating (438→470 slots bought only +1.3% tier). Room lever exhausted: fr ≈ 2.0 GiB is the hard ceiling at 131K ctx. Keep IK2_ROOM_MB=256.
+### 2026-11-22 â€” E2 CANDIDATE: IK2_ROOM_MB=128 (tier 1.8 â†’ 1.9 GiB, 438 â†’ 470 slots)
+- Result: 470 slots, tier coverage 31.5â†’32.8%, fetch 994.7â†’977.1 MiB/token. No OOM, no `no slot free`.
+- Decode (tok/s): 17.31, 17.91, 17.71, 17.72, 17.92, 17.74 â†’ **median 17.73** (+0.6% vs E1's 17.62).
+- Prefill median 42.6 â€” no regression.
+- **VERDICT: REJECT.** +0.6% is inside the Â±1.3% noise band and coverage-per-slot is saturating (438â†’470 slots bought only +1.3% tier). Room lever exhausted: fr â‰ˆ 2.0 GiB is the hard ceiling at 131K ctx. Keep IK2_ROOM_MB=256.
 - Negative result: further tier growth via room is done; remaining gains must come from better *ranking* of what fills the tier (E3: profile regen) or fewer bytes per expert (out of scope, requant).
 
-### 2026-11-22 — E3 SCOPED: profile regeneration (workload-matched tier ranking)
+### 2026-11-22 â€” E3 SCOPED: profile regeneration (workload-matched tier ranking)
 - Shipped profile `expert-profile-ik2mini.bin` covers 31.5% at 438 slots; ranking drives pool sizing (off_value = picks-per-byte, ik2_main.cu:5593-5604), warm fill order (:5611-5643) and prefill prefetch seed (:5646-5655).
-- `IK2_POP_OUT=FILE` (process exit) + `pop_count` at routing time (:313, cache-state independent) → profile from natural runs.
-- Plan: 6 diverse natural prompts (story / TCP-UDP / French Revolution / meal plan / photosynthesis / Python code — all ≠ bench prompt), one CLI process each with IK2_POP_OUT=prof-N.bin, --gen 512; merge counts (merge_profiles.py, uint64 element-wise add); E3 candidate = IK2_WARM=<merged>, control/candidate/control vs 17.62.
+- `IK2_POP_OUT=FILE` (process exit) + `pop_count` at routing time (:313, cache-state independent) â†’ profile from natural runs.
+- Plan: 6 diverse natural prompts (story / TCP-UDP / French Revolution / meal plan / photosynthesis / Python code â€” all â‰  bench prompt), one CLI process each with IK2_POP_OUT=prof-N.bin, --gen 512; merge counts (merge_profiles.py, uint64 element-wise add); E3 candidate = IK2_WARM=<merged>, control/candidate/control vs 17.62.
 
-### 2026-11-22 — E3 CANDIDATE: regenerated IK2_WARM profile (natural workload) — ACCEPTED
+### 2026-11-22 â€” E3 CANDIDATE: regenerated IK2_WARM profile (natural workload) â€” ACCEPTED
 - Built `expert-profile-natural.bin` (hill-climb\): merged IK2_POP_OUT counts from 6 diverse natural prompts (story / TCP-UDP / French Revolution / meal plan / photosynthesis / Python code; bench prompt EXCLUDED), one process each, --gen 512; merged via merge_profiles.py (format n_layer=24, E=128, uint64 counts; 24,584 B file; 1.22M picks).
-- Same bench as E0/E1/E2. Result: 440 slots (vs 438 — pool sizing is picks-per-byte driven), tier coverage 31.5→**39.5%**, staging 2.6→1.3%, fetch 994.7→**889.1 MiB/token**.
-- Decode (tok/s): 19.06, 19.04, 18.52, 18.54, 19.10, 19.14 → **median 19.05**.
+- Same bench as E0/E1/E2. Result: 440 slots (vs 438 â€” pool sizing is picks-per-byte driven), tier coverage 31.5â†’**39.5%**, staging 2.6â†’1.3%, fetch 994.7â†’**889.1 MiB/token**.
+- Decode (tok/s): 19.06, 19.04, 18.52, 18.54, 19.10, 19.14 â†’ **median 19.05**.
 - Prefill 42.2-43.8 (no regression). No deadlock/OOM.
-- Trailing control (shipped profile, same session): 17.59, 17.37, 17.70, 17.46, 17.45, 17.21 → median 17.46 (one prefill outlier 34.1, decode unaffected). Lead control E1: 17.62.
-- **VERDICT: ACCEPT.** 19.05 beats both neighbours (+8.1% / +9.1%), far outside ±1.3% noise. Gain is honest: bench prompt excluded from profile-gen set; 6-prompt diversity ranks the general-text expert head, which transfers better than the shipped single-workload profile.
-- Cross-check: 889.1 MiB ÷ 52.5 ms/token ≈ 16.9 GiB/s effective PCIe — consistent with E1b's fetch-bound model.
+- Trailing control (shipped profile, same session): 17.59, 17.37, 17.70, 17.46, 17.45, 17.21 â†’ median 17.46 (one prefill outlier 34.1, decode unaffected). Lead control E1: 17.62.
+- **VERDICT: ACCEPT.** 19.05 beats both neighbours (+8.1% / +9.1%), far outside Â±1.3% noise. Gain is honest: bench prompt excluded from profile-gen set; 6-prompt diversity ranks the general-text expert head, which transfers better than the shipped single-workload profile.
+- Cross-check: 889.1 MiB Ã· 52.5 ms/token â‰ˆ 16.9 GiB/s effective PCIe â€” consistent with E1b's fetch-bound model.
 
-### 2026-11-22 — E3-generality: unseen-prompt check — PASSED (profile transfers)
+### 2026-11-22 â€” E3-generality: unseen-prompt check â€” PASSED (profile transfers)
 - Second prompt: microservices question (in neither the bench nor the 6-prompt profile set).
-- Candidate (natural profile): 16.49, 18.32, 19.13 → median 18.32; tier 40.6%.
-- Control (shipped profile): 15.85, 16.14, 16.18 → median 16.14; tier 24.2%.
-- **+13.5% on a fully unseen prompt** → not bench-overfit; the natural profile ranks the general-text expert head. Log e3-generality.log.
+- Candidate (natural profile): 16.49, 18.32, 19.13 â†’ median 18.32; tier 40.6%.
+- Control (shipped profile): 15.85, 16.14, 16.18 â†’ median 16.14; tier 24.2%.
+- **+13.5% on a fully unseen prompt** â†’ not bench-overfit; the natural profile ranks the general-text expert head. Log e3-generality.log.
 
-### 2026-11-22 — Live server config updated (best config applied)
+### 2026-11-22 â€” Live server config updated (best config applied)
 - `expert-profile-natural.bin` copied to `C:\LLM models\project-maya\data\expert-profile-natural.bin` (stable location, survives hill-climb dir cleanup).
 - `maya-inkling-2-mini.json` env: IK2_UNSUPPORTED=1, IK2_KV=fp8, IK2_WARM=data\expert-profile-natural.bin, **IK2_ROOM_MB=256**. Args unchanged (--model Q3 GGUF, --max-context 131072, --drafting off), port 8095. JSON validated (json.load). Server was stopped during the edit.
-- Cumulative: 16.02 → 19.05 decode (+18.9%), prefill ~42 (+~5% vs 41.0 baseline... within/above noise, secondary metric unchanged in practice).
+- Cumulative: 16.02 â†’ 19.05 decode (+18.9%), prefill ~42 (+~5% vs 41.0 baseline... within/above noise, secondary metric unchanged in practice).
 
-### 2026-11-22 — E4 CANDIDATE: 20-prompt profile (expert-profile-natural20.bin) — REJECTED
-- 14 additional diverse prompts profiled (IK2_POP_OUT, --gen 512 each; all clean 21.8-24.5 tok/s), merged with prof-0..5 → natural20 (24,584 B, 4.04M picks).
-- Bench 3×control / 6×candidate / 3×control, same session (e4-natural20.log, bench-e4.ps1):
-  - Control (6-prompt natural profile): 19.09, 19.13, 19.11 | 18.25(outlier), 19.13, 19.14 → median 19.12; tier 39.5%, fetch 889.1 MiB/token.
-  - Candidate (natural20): 18.71, 18.71, 18.71, 18.71, 18.70, 18.71 → median 18.71; tier 37.8%, fetch 918.5 MiB/token.
-- **VERDICT: REJECT (−2.1%).** Adding breadth diluted the ranking: the 20-prompt mix (haiku, email, chess, …) spreads picks over a flatter head, while the 6-prompt tech/prose set ranks this workload family better. Profile quality is WORKLOAD-SIMILARITY-driven, not size-driven. Keep `expert-profile-natural.bin` (6-prompt).
-- Practical corollary: the ideal profile is one generated from the user's own real chats — `IK2_POP_OUT` can be set in the server config env block; the engine writes the profile at server exit. Not done now (needs user's real workload accumulated).
+### 2026-11-22 â€” E4 CANDIDATE: 20-prompt profile (expert-profile-natural20.bin) â€” REJECTED
+- 14 additional diverse prompts profiled (IK2_POP_OUT, --gen 512 each; all clean 21.8-24.5 tok/s), merged with prof-0..5 â†’ natural20 (24,584 B, 4.04M picks).
+- Bench 3Ã—control / 6Ã—candidate / 3Ã—control, same session (e4-natural20.log, bench-e4.ps1):
+  - Control (6-prompt natural profile): 19.09, 19.13, 19.11 | 18.25(outlier), 19.13, 19.14 â†’ median 19.12; tier 39.5%, fetch 889.1 MiB/token.
+  - Candidate (natural20): 18.71, 18.71, 18.71, 18.71, 18.70, 18.71 â†’ median 18.71; tier 37.8%, fetch 918.5 MiB/token.
+- **VERDICT: REJECT (âˆ’2.1%).** Adding breadth diluted the ranking: the 20-prompt mix (haiku, email, chess, â€¦) spreads picks over a flatter head, while the 6-prompt tech/prose set ranks this workload family better. Profile quality is WORKLOAD-SIMILARITY-driven, not size-driven. Keep `expert-profile-natural.bin` (6-prompt).
+- Practical corollary: the ideal profile is one generated from the user's own real chats â€” `IK2_POP_OUT` can be set in the server config env block; the engine writes the profile at server exit. Not done now (needs user's real workload accumulated).
 
-## STATUS — PLATEAU (declared 2026-11-22)
+## STATUS â€” PLATEAU (declared 2026-11-22)
 
 | metric | baseline | best | ceiling | measurement |
 |---|---|---|---|---|
@@ -272,8 +272,8 @@ Skill: inference-optimisation. Started 2026-11-22.
 | fetch/token | 1135 MiB | 889 MiB | 0 if all resident | engine offload counters |
 
 - Winning changes: `IK2_ROOM_MB=256` (E1, +10.0%) + regenerated natural profile as `IK2_WARM` (E3, +8.1%). Both applied to `maya-inkling-2-mini.json`; profile at `data\expert-profile-natural.bin`.
-- Why it stops here (evidence): decode is ~100% PCIe-fetch-bound (889 MiB ÷ 52.5 ms ≈ 17 GiB/s effective); tier budget is hard-capped by fr ≈ 2.0 GiB at 131K ctx (E2: +0.1 GiB bought +0.6% tok/s, inside noise); profile ranking converged (E4: breadth dilutes, −2.1%); staging/prefetch knobs are prefill-side or steal tier bytes (E1b analysis).
-- Remaining levers, ranked: (1) 12+ GB VRAM card → experts resident, ~2-3× decode (hardware); (2) requant experts to fewer bytes/pick (lossy, out of scope per constraints); (3) speculative drafting (needs resident VRAM, N/A on 8 GB); (4) profile from user's actual server chats via IK2_POP_OUT in server env (workload-matched, est. +1-3 tok/s, needs accumulated real usage); (5) IK2_STAGE 16→8 frees ~0.13 GiB for tier ≈ +0.5-0.7% decode — sub-noise, deadlock-risk, not attempted.
+- Why it stops here (evidence): decode is ~100% PCIe-fetch-bound (889 MiB Ã· 52.5 ms â‰ˆ 17 GiB/s effective); tier budget is hard-capped by fr â‰ˆ 2.0 GiB at 131K ctx (E2: +0.1 GiB bought +0.6% tok/s, inside noise); profile ranking converged (E4: breadth dilutes, âˆ’2.1%); staging/prefetch knobs are prefill-side or steal tier bytes (E1b analysis).
+- Remaining levers, ranked: (1) 12+ GB VRAM card â†’ experts resident, ~2-3Ã— decode (hardware); (2) requant experts to fewer bytes/pick (lossy, out of scope per constraints); (3) speculative drafting (needs resident VRAM, N/A on 8 GB); (4) profile from user's actual server chats via IK2_POP_OUT in server env (workload-matched, est. +1-3 tok/s, needs accumulated real usage); (5) IK2_STAGE 16â†’8 frees ~0.13 GiB for tier â‰ˆ +0.5-0.7% decode â€” sub-noise, deadlock-risk, not attempted.
 - Stability: no `no slot free` deaths on any natural prompt at 440 slots (deaths only with junk-token prompts at tiny tiers); no OOM; no output-quality change claimed or needed (lossless levers only). Not verified: long-context retrieval needles and concurrent soak (single-user box, drafting off, KV fp8 unchanged from before the climb).
 - Files: PLAN.md, THEORY.md, ledger.jsonl (E0-E4 + generality + config-apply), best-config.json (e3 config), configs/ unchanged, logs baseline-natural / e1-room256 / control-tail / e2-room128 / e3-* / e3-generality / e4-natural20 .log.
 
@@ -288,86 +288,86 @@ User observed the CPU is fully idle during decode and suspected an unblocked res
 - Expected ceiling: idle window caps useful prediction at ~f=0.3-0.38 of fetch bytes; with hit-rate 0.4-0.8 on predicted experts -> est. decode 19.05 -> 23-25 tok/s. If prediction quality is poor (misses are by definition low-rank experts), reject and revert.
 - Status: implementation delegated (fixer, ik2_main.cu only, gates: g_off && T==1 && cst!=g_s && IK2_DF>0). Acceptance: byte-identical 40-token greedy vs pre-change exe with IK2_DF=8 and =4 AND unset; then orchestrator benches control/candidate/control 6x medians.
 
-### E5-B round-2 result (2026-11-22): same-token predictor AT BASELINE — REJECTED, lever closed
+### E5-B round-2 result (2026-11-22): same-token predictor AT BASELINE â€” REJECTED, lever closed
 
-df_prev[l] (this layer's previous-visit picks) as predictor: precision 44.6% (k=2) / 45.4% (k=4). But the new prevhit counter shows **49.6% of all picks (7429/14976) repeat the layer's previous visit** — random-subset expectation for k=2 of an 8-pick set with 49.6% repeats is 49.6%. The predictor sits AT baseline; top[] order carries no ranking signal. Bytes: 902.9 → 1011.3 (+12%) / 1122.8 (+24%) MiB/token; spot 17.4/15.9/14.9. Break-even precision ≈ 59% (saved 0.161 ms/consumed vs exposed 3.91 MiB × (1−p) at saturated link). Fixer's residual idea — rank stored picks by routing weight — is speculative at a 9-pt margin; not pursued after two data-driven rejections.
+df_prev[l] (this layer's previous-visit picks) as predictor: precision 44.6% (k=2) / 45.4% (k=4). But the new prevhit counter shows **49.6% of all picks (7429/14976) repeat the layer's previous visit** â€” random-subset expectation for k=2 of an 8-pick set with 49.6% repeats is 49.6%. The predictor sits AT baseline; top[] order carries no ranking signal. Bytes: 902.9 â†’ 1011.3 (+12%) / 1122.8 (+24%) MiB/token; spot 17.4/15.9/14.9. Break-even precision â‰ˆ 59% (saved 0.161 ms/consumed vs exposed 3.91 MiB Ã— (1âˆ’p) at saturated link). Fixer's residual idea â€” rank stored picks by routing weight â€” is speculative at a 9-pt margin; not pursued after two data-driven rejections.
 
 Verdict: REJECT. Code default-off byte-identical (all three gates pass; unset run 902.9 MiB/token = pristine). Backup build\Release\maya-ik2.pre-df.exe. Lever B CLOSED.
 
-### E7 (2026-11-22): host-DMA decode path — zero-code candidate
+### E7 (2026-11-22): host-DMA decode path â€” zero-code candidate
 
-IK2_POP_OUT=1 → g_pop non-empty → :3440 graph short-circuit skipped → decode falls to exec host-MV branch (:3825, S≤64), misses via EC.get → cudaMemcpyAsync on copy engine, overlap stream g_cs ACTIVE (g_prof false, unlike IK2_PROF which forces single-stream + per-visit syncs). Spot: 22.6 vs 18.9 tok/s. A/B: bench-e7.ps1, control 3× / candidate 6× / control 3×, + 40-token greedy pair. Side effects: per-pick atomic, profile file "1" written at exit.
+IK2_POP_OUT=1 â†’ g_pop non-empty â†’ :3440 graph short-circuit skipped â†’ decode falls to exec host-MV branch (:3825, Sâ‰¤64), misses via EC.get â†’ cudaMemcpyAsync on copy engine, overlap stream g_cs ACTIVE (g_prof false, unlike IK2_PROF which forces single-stream + per-visit syncs). Spot: 22.6 vs 18.9 tok/s. A/B: bench-e7.ps1, control 3Ã— / candidate 6Ã— / control 3Ã—, + 40-token greedy pair. Side effects: per-pick atomic, profile file "1" written at exit.
 
-### E7 result (2026-11-22): host-DMA decode path — ACCEPTED, new best
+### E7 result (2026-11-22): host-DMA decode path â€” ACCEPTED, new best
 
-- Control lead 3×: 19.09 / 19.09 / 19.11 → median 19.09. Candidate (IK2_POP_OUT=1) 6×: 23.13, 23.15, 23.05, 22.44, 23.08, 23.06 → **median 23.06 tok/s (+21%)**. Control tail 3×: 18.59 / 18.87 / 18.76 → median 18.76 (+23% vs candidate). Far beyond ±1.3% noise.
-- Lossless gate: 40-token greedy stream TOKEN-IDENTICAL (fc /b diff is only the shifted prefill stat fields — host path populates `cache 768 hits, 1743 misses, 6.6 GiB copied` where the graph path prints zeros).
+- Control lead 3Ã—: 19.09 / 19.09 / 19.11 â†’ median 19.09. Candidate (IK2_POP_OUT=1) 6Ã—: 23.13, 23.15, 23.05, 22.44, 23.08, 23.06 â†’ **median 23.06 tok/s (+21%)**. Control tail 3Ã—: 18.59 / 18.87 / 18.76 â†’ median 18.76 (+23% vs candidate). Far beyond Â±1.3% noise.
+- Lossless gate: 40-token greedy stream TOKEN-IDENTICAL (fc /b diff is only the shifted prefill stat fields â€” host path populates `cache 768 hits, 1743 misses, 6.6 GiB copied` where the graph path prints zeros).
 - Prefill unchanged (43.0 tok/s, experts 0.14 s). Tier unchanged (440 experts / 1.8 GiB, warm fill intact). No OOM, no slot deaths, coherent output.
-- Mechanism (matches lever-A samples: link idle ~70% of token in graph mode): host path (:3825, S≤64) issues misses as cudaMemcpyAsync on the overlap copy stream g_cs while the GPU computes; the graph path's device copy kernel serializes per visit.
-- Cumulative: baseline 16.02 → E1/E3 19.05 → **23.06 (+44.2%)**.
-- Cost: zero code; env toggle only. Side effects: per-pick atomic (negligible); a profile file written at process exit (g_pop) — a BONUS: pointed at a real filename in the live config it continuously captures the user's real-chat expert profile (the parked E3b lever for free).
+- Mechanism (matches lever-A samples: link idle ~70% of token in graph mode): host path (:3825, Sâ‰¤64) issues misses as cudaMemcpyAsync on the overlap copy stream g_cs while the GPU computes; the graph path's device copy kernel serializes per visit.
+- Cumulative: baseline 16.02 â†’ E1/E3 19.05 â†’ **23.06 (+44.2%)**.
+- Cost: zero code; env toggle only. Side effects: per-pick atomic (negligible); a profile file written at process exit (g_pop) â€” a BONUS: pointed at a real filename in the live config it continuously captures the user's real-chat expert profile (the parked E3b lever for free).
 - Wart: cumulative `offload:` picks line prints zeros on this path (device counters unused; per-run stats live in the `cache N hits, M misses` fields instead). Cosmetic.
 
 ### Post-E7 status (2026-11-22)
 
-New best decode 23.06 tok/s median. Remaining levers: E6 CPU lane (parked, 1.44× ceiling, big lift), profile refresh from accumulated live IK2_POP_OUT captures (free, passive), copy-vectorization of the graph path (superseded by E7's DMA path). Link now the binding constraint again: 889 MiB/token at ~24.5 GiB/s DMA ceiling ≈ 36 ms/token ≈ 27.5 tok/s practical ceiling on this path; headroom ~+19% before PCIe-saturated.
+New best decode 23.06 tok/s median. Remaining levers: E6 CPU lane (parked, 1.44Ã— ceiling, big lift), profile refresh from accumulated live IK2_POP_OUT captures (free, passive), copy-vectorization of the graph path (superseded by E7's DMA path). Link now the binding constraint again: 889 MiB/token at ~24.5 GiB/s DMA ceiling â‰ˆ 36 ms/token â‰ˆ 27.5 tok/s practical ceiling on this path; headroom ~+19% before PCIe-saturated.
 
 ### Lever A (2026-11-22, folded into E7 session): nvidia-smi during live decode
 
 
-Decode-phase steady state: 7667/8192 MiB VRAM used (~0.5 GiB headroom — tier hard-capped, confirms E1/E2 saturation), GPU util 100% (any-kernel metric), **memory controller busy only 27-34% of wall time → link idle ~70% of each token in graph mode**. That idle share is the E7 headroom: a path that keeps the copy engine fed during GEMM/routing windows converts it directly. VRAM accounting vs engine log still leaves ~1.4 GiB unexplained (graphs/logits/ring pools/fragmentation) — not actionable at 0.5 GiB free.
+Decode-phase steady state: 7667/8192 MiB VRAM used (~0.5 GiB headroom â€” tier hard-capped, confirms E1/E2 saturation), GPU util 100% (any-kernel metric), **memory controller busy only 27-34% of wall time â†’ link idle ~70% of each token in graph mode**. That idle share is the E7 headroom: a path that keeps the copy engine fed during GEMM/routing windows converts it directly. VRAM accounting vs engine log still leaves ~1.4 GiB unexplained (graphs/logits/ring pools/fragmentation) â€” not actionable at 0.5 GiB free.
 
-#User insight: CPU path is NVFP4-only; porting the 8 Q3 block types to the AVX2 CPU lane would let CPU COMPUTE a share of expert misses locally from pinned RAM (no PCIe), overlapped with GPU fetch of the rest. Math: token time = max((1-f)*900MiB/17GiB/s, f*900MiB/CPU_GBps). At 10 GB/s CPU -> f=0.37 -> ~30 tok/s (+58%); at 5 GB/s -> ~24.5 (+28%). Stacks with link fixes (E5 round-2). Cost: biggest lift yet — 8 CPU kernel ports + hybrid miss-scheduler + per-visit CPU-GPU sync. Probe dispatched (temp cpu-probe dir): faithful Q3_K/Q4_K AVX2 dequant-GEMM, single+all-core, RAM bw sanity. Verdict on probe numbers. No GPU use during probe (E5 round-2 diagnosis in flight).
+#User insight: CPU path is NVFP4-only; porting the 8 Q3 block types to the AVX2 CPU lane would let CPU COMPUTE a share of expert misses locally from pinned RAM (no PCIe), overlapped with GPU fetch of the rest. Math: token time = max((1-f)*900MiB/17GiB/s, f*900MiB/CPU_GBps). At 10 GB/s CPU -> f=0.37 -> ~30 tok/s (+58%); at 5 GB/s -> ~24.5 (+28%). Stacks with link fixes (E5 round-2). Cost: biggest lift yet â€” 8 CPU kernel ports + hybrid miss-scheduler + per-visit CPU-GPU sync. Probe dispatched (temp cpu-probe dir): faithful Q3_K/Q4_K AVX2 dequant-GEMM, single+all-core, RAM bw sanity. Verdict on probe numbers. No GPU use during probe (E5 round-2 diagnosis in flight).
 
 ### E6 UN-PARKED (2026-11-22, user decision): hybrid CPU expert lane now viable
 
-E7 changed the calculus: decode now runs the host-MV exec branch (no CUDA graph), misses are host-side EC.get decisions → a per-visit CPU/GPU split needs no graph surgery. Probe numbers already in hand (Q3_K 9.78 GB/s all-core, RAM 42.4 GB/s; q3k_bench.c = tested AVX2 kernels). Equal-split math vs NEW baseline 23.06 (889 MiB/token, ~24.5 GiB/s DMA): f≈0.29 → ~36 tok/s ideal; f=0.2 → ~33 (+43%). Dispatched to fixer (ses_dfd19a739ffe6AVXFUpenUMvi8): `IK2_CPU_FRAC` env gate (default 0, byte-identical), AVX2 dot kernels for ALL expert types in BOTH UD-Q3_K_XL and UD-Q4_K_XL (host scalar decode_value = ground truth), persistent worker pool, per-visit miss split, activations D2H first so workers overlap GPU fetch, H2D result upload event-synced into combine. Gates: default-off byte-identical vs maya-ik2.pre-df.exe; per-type selftest <1e-3 rel err; coherent output at frac 0.25/0.5 both GGUFs; `cpu lane:` stats line. ON-mode NOT byte-identical (accumulation order) — correctness = selftest + coherence. A/B: orchestrator, IK2_CPU_FRAC 0.15/0.25/0.5 vs unset control, both models, accept only if median beats both controls beyond ±1.3% with no deadlock/OOM/degenerate output.
+E7 changed the calculus: decode now runs the host-MV exec branch (no CUDA graph), misses are host-side EC.get decisions â†’ a per-visit CPU/GPU split needs no graph surgery. Probe numbers already in hand (Q3_K 9.78 GB/s all-core, RAM 42.4 GB/s; q3k_bench.c = tested AVX2 kernels). Equal-split math vs NEW baseline 23.06 (889 MiB/token, ~24.5 GiB/s DMA): fâ‰ˆ0.29 â†’ ~36 tok/s ideal; f=0.2 â†’ ~33 (+43%). Dispatched to fixer (ses_dfd19a739ffe6AVXFUpenUMvi8): `IK2_CPU_FRAC` env gate (default 0, byte-identical), AVX2 dot kernels for ALL expert types in BOTH UD-Q3_K_XL and UD-Q4_K_XL (host scalar decode_value = ground truth), persistent worker pool, per-visit miss split, activations D2H first so workers overlap GPU fetch, H2D result upload event-synced into combine. Gates: default-off byte-identical vs maya-ik2.pre-df.exe; per-type selftest <1e-3 rel err; coherent output at frac 0.25/0.5 both GGUFs; `cpu lane:` stats line. ON-mode NOT byte-identical (accumulation order) â€” correctness = selftest + coherence. A/B: orchestrator, IK2_CPU_FRAC 0.15/0.25/0.5 vs unset control, both models, accept only if median beats both controls beyond Â±1.3% with no deadlock/OOM/degenerate output.
 
-### E5 round-2 diagnosis (2026-11-22): where the link gap lives — fixer report accepted
+### E5 round-2 diagnosis (2026-11-22): where the link gap lives â€” fixer report accepted
 
-- Copy is a device zero-copy kernel (ik2_off.cu:68-82: uint4 16 B/thread, 4 in flight, grid 2×SM×256 ≈ 25% occupancy), NOT copy-engine DMA — the 24.3 GiB/s probe was DMA. Per-expert sequential inside one kernel per visit; whole-visit barrier (experts wait for last byte of last miss, ik2_main.cu:2477).
+- Copy is a device zero-copy kernel (ik2_off.cu:68-82: uint4 16 B/thread, 4 in flight, grid 2Ã—SMÃ—256 â‰ˆ 25% occupancy), NOT copy-engine DMA â€” the 24.3 GiB/s probe was DMA. Per-expert sequential inside one kernel per visit; whole-visit barrier (experts wait for last byte of last miss, ik2_main.cu:2477).
 - Plan kernel (ik2_off.cu:9-65, <<<1,32>>>): ring-wide tag scan; clock hand advances n_fetch/visit; host can't read hand inside a captured graph. Device-side prefetch trick: prefetched slot gets `used[s]=cnt->seq+1` (victim-protected, still tag-matchable).
 - W.use is HOST-only (never uploaded, never touched by route_token/plan). Live in-graph signals exist: `g_offs.heat` (VRAM, atomicAdd per pick) + OffCount. Next-visit layer table derivable from static plan (ik2_main.cu:5104-5109).
 - ALL decode is on g_s; g_cs 100% idle in fast_token_launches (verified 2200-2498). Per-visit: copy 0.757 ms + non-copy 0.35 ms = 1.104 ms; gap-vs-per-byte split inseparable from wall clock alone; host-MV (DMA, IK2_POP_OUT=1) spot runs 22.6 vs 18.9 tok/s single-run hint copy mechanism matters.
-- Lever ranking: **A** tier-budget sanity (~1.4 GiB unexplained VRAM; 1.15-1.30x; diagnose first, may be config) > **B** device-side predicted prefetch k=1-2 (1.10-1.20x; design fully specified) > **C** per-expert copy split on g_cs (1.03-1.10x) > **D** copy hygiene 8×uint4/__ldg (≤1.03x) > **E** DMA predicted copies (medium-high risk) > **F** bigger IK2_STAGE ring (+3-6% but eats 0.6-1 GiB that A wants).
+- Lever ranking: **A** tier-budget sanity (~1.4 GiB unexplained VRAM; 1.15-1.30x; diagnose first, may be config) > **B** device-side predicted prefetch k=1-2 (1.10-1.20x; design fully specified) > **C** per-expert copy split on g_cs (1.03-1.10x) > **D** copy hygiene 8Ã—uint4/__ldg (â‰¤1.03x) > **E** DMA predicted copies (medium-high risk) > **F** bigger IK2_STAGE ring (+3-6% but eats 0.6-1 GiB that A wants).
 - Actions: B dispatched (revert round-1 inert exec patch; implement graph-path predicted prefetch, env IK2_DF=k, staging-only, cross-stream overlap with visit N+1 dense/attn, byte-identical gates k=0/1/2). A folded into next bench (nvidia-smi breakdown during decode). CPU probe (E6) running in parallel.
 
 ### E5-B round-1 result (2026-11-22): mechanism works, W.use predictor REJECTED on counters (no A/B needed)
 
 - Implemented + all three byte-identical gates pass (unset/1/2); overlap layout proven from captured dependency graph: df kernel+copy on g_cs concurrent with visit N+1 dense/attn/plan, joined before experts; victim safety via used=seq+1; tier untouched (38.4% identical all runs).
-- BUT predictor precision: k=1 → 194/1872 predictions consumed (10.4%), +162 MiB/token pure waste (902.9 → 1065.0); k=2 → 284/3744 (7.6%), +335 waste (1238.5). Stage hits 210→404→494 of 14976 picks (1.4%→2.7%→3.3%). Spot tok/s 17.4/15.9/14.9 — net negative both k. W.use top-k is token-independent; ceiling ~10% when 8 picks/128 experts vary per token.
-- Structural insight (fixer): looped core layers 6-17 visited 3×/token (36/48 visits); previous pass's picks for the same layer are 1 device store away ([n_layer][K] table written by off_fetch_plan) → same-token predictor with much higher expected precision. Also explains low stage%: previous-pass expert is ~12 visits back, evicted from the 16-slot ring (n=16 holds ~5.5 visits).
+- BUT predictor precision: k=1 â†’ 194/1872 predictions consumed (10.4%), +162 MiB/token pure waste (902.9 â†’ 1065.0); k=2 â†’ 284/3744 (7.6%), +335 waste (1238.5). Stage hits 210â†’404â†’494 of 14976 picks (1.4%â†’2.7%â†’3.3%). Spot tok/s 17.4/15.9/14.9 â€” net negative both k. W.use top-k is token-independent; ceiling ~10% when 8 picks/128 experts vary per token.
+- Structural insight (fixer): looped core layers 6-17 visited 3Ã—/token (36/48 visits); previous pass's picks for the same layer are 1 device store away ([n_layer][K] table written by off_fetch_plan) â†’ same-token predictor with much higher expected precision. Also explains low stage%: previous-pass expert is ~12 visits back, evicted from the 16-slot ring (n=16 holds ~5.5 visits).
 - Round 2 dispatched: same-token predictor (IK2_DF=k = top-k of previous-pass picks for l_next, tier/duplicate/staged-excluded), same byte-identical gates (unset/2/4) + stage counts + precision report.
 - Code state: ik2_off.cu:84-152 off_df_plan_kernel (W.use top-k, to be replaced), df_use upload 5710-5723, events/stream layout 2240-2471, df fields 1722-1729. Backup build\Release\maya-ik2.pre-df.exe = pristine pre-DF binary.
 
-### E6 CPU-lane probe result (2026-11-22): ceiling 1.44x — PARKED unless link levers fail
+### E6 CPU-lane probe result (2026-11-22): ceiling 1.44x â€” PARKED unless link levers fail
 
 - Probe: temp cpu-probe\q3k_bench.c (AVX2, MSVC /O2), block layouts copied from engine decode_value (Q3_K 110 B, Q4_K 144 B), selftest vs engine scalar relerr ~5e-8. Machine: Ryzen 5 5600X 6C/12T (3.7 base/4.6 boost), DDR4-3200 dual-channel; RAM read ceiling 42.4 GB/s (83% of 51.2).
-- Q3_K expert GEMM: **9.78 GB/s** stream, 6 physical cores (ALU-bound — only 23% of DRAM; SMT adds just 35%; all-core clock droop 4.6→4.0). Q4_K ~20 GB/s.
-- Hybrid math: ideal overlap 18.25+9.78=28 GB/s → 33.8 ms (1.53x, DRAM 66% — tight). Realistic f≤0.3 → GPU critical at 36.3 ms/token ≈ **1.44x (27.5 tok/s)**.
-- Cost: 5 AVX2 type ports (IQ2_XS/IQ2_S/Q3_K/IQ3_S/IQ4_NL — host scalar references already exist in ik2_kernels.cu to copy) + hybrid miss-scheduler + **breaking the CUDA graph per token** (picks are device-side inside the graph; CPU needs host knowledge per visit). Highest-effort lever; park.
+- Q3_K expert GEMM: **9.78 GB/s** stream, 6 physical cores (ALU-bound â€” only 23% of DRAM; SMT adds just 35%; all-core clock droop 4.6â†’4.0). Q4_K ~20 GB/s.
+- Hybrid math: ideal overlap 18.25+9.78=28 GB/s â†’ 33.8 ms (1.53x, DRAM 66% â€” tight). Realistic fâ‰¤0.3 â†’ GPU critical at 36.3 ms/token â‰ˆ **1.44x (27.5 tok/s)**.
+- Cost: 5 AVX2 type ports (IQ2_XS/IQ2_S/Q3_K/IQ3_S/IQ4_NL â€” host scalar references already exist in ik2_kernels.cu to copy) + hybrid miss-scheduler + **breaking the CUDA graph per token** (picks are device-side inside the graph; CPU needs host knowledge per visit). Highest-effort lever; park.
 
-### E6 A/B round-1 (2026-11-22, same session, Q3 @131072, 6× --gen 256)
+### E6 A/B round-1 (2026-11-22, same session, Q3 @131072, 6Ã— --gen 256)
 
 bench-cpufrac.ps1, env identical both arms incl. IK2_POP_OUT=1; only IK2_CPU_FRAC varies.
-- ctrl-a median 22.96 (22.72/23.00/22.92/22.77/23.09/23.05); ctrl-b median 23.15 (23.16/23.16/22.87/23.18/23.13/23.05) — controls within ±0.8%.
-- f0.15 → 25.63 (+11.6%); f0.25 → 25.86 (+12.6%); **f0.5 → 27.66 (+20.5%)** (26.95/27.36/27.48/27.83/28.87/29.51).
+- ctrl-a median 22.96 (22.72/23.00/22.92/22.77/23.09/23.05); ctrl-b median 23.15 (23.16/23.16/22.87/23.18/23.13/23.05) â€” controls within Â±0.8%.
+- f0.15 â†’ 25.63 (+11.6%); f0.25 â†’ 25.86 (+12.6%); **f0.5 â†’ 27.66 (+20.5%)** (26.95/27.36/27.48/27.83/28.87/29.51).
 - CPU lane at f0.5: 20944 experts, 309.6 MiB/token moved off PCIe, 0.39 ms/visit avg; no slot deaths, no OOM, prefill unchanged 42-44.
-- Monotonic rise through 0.5 → curve sweep dispatched (f0.5 ctrl / f0.75 / f0.9 / f0.5 ctrl) to find the peak before the live-config verdict.
+- Monotonic rise through 0.5 â†’ curve sweep dispatched (f0.5 ctrl / f0.75 / f0.9 / f0.5 ctrl) to find the peak before the live-config verdict.
 
-## E6 RESULT (2026-11-22): hybrid CPU lane implemented — A/B in flight
+## E6 RESULT (2026-11-22): hybrid CPU lane implemented â€” A/B in flight
 
 ### Implementation (fixer round-1, accepted after code review)
-- `IK2_CPU_FRAC` (float 0..1, default 0): first ceil(frac×misses) experts per visit, ascending id, computed on CPU from pinned RAM via **ggml-cpu's own AVX2 vec_dot kernels** (the 9.78 GB/s probe measured exactly these; cover every expert type in both UD Q3_K_XL and Q4_K_XL — q3_K 5.9e-8, q8_0 8.3e-8, iq4_nl 1.3e-7, nvfp4 0 rel err; IQ2/IQ3 variants lack ggml quantizers for synthetic rows but run end-to-end). No hand port — cpu-probe file not needed.
-- Mechanism: frac>0 disables the fast-token graph shortcut (verified :3447-3448 `g_cpu_frac <= 0` on the gate); deterministic split at :3869-3884 (misses insertion-sorted, first n_cpu to CPU, applied at :3901); activations D2H right after routing; results H2D into the combine buffer before moe_combine — visit waits for both lanes. Persistent worker pool, lazy init.
+- `IK2_CPU_FRAC` (float 0..1, default 0): first ceil(fracÃ—misses) experts per visit, ascending id, computed on CPU from pinned RAM via **ggml-cpu's own AVX2 vec_dot kernels** (the 9.78 GB/s probe measured exactly these; cover every expert type in both UD Q3_K_XL and Q4_K_XL â€” q3_K 5.9e-8, q8_0 8.3e-8, iq4_nl 1.3e-7, nvfp4 0 rel err; IQ2/IQ3 variants lack ggml quantizers for synthetic rows but run end-to-end). No hand port â€” cpu-probe file not needed.
+- Mechanism: frac>0 disables the fast-token graph shortcut (verified :3447-3448 `g_cpu_frac <= 0` on the gate); deterministic split at :3869-3884 (misses insertion-sorted, first n_cpu to CPU, applied at :3901); activations D2H right after routing; results H2D into the combine buffer before moe_combine â€” visit waits for both lanes. Persistent worker pool, lazy init.
 - Gates: default-off 40-token greedy **byte-identical to pre-df exe**; frac .25/.5 coherent English, deterministic across builds; `cpu lane: N experts, X MiB a token, Y ms a visit` stats line. Files: native_expert.{hpp,cpp} (shared kernels, additive), ik2_cpu.{hpp,cpp}, ik2_main.cu.
-- Spot (single runs, host path): Q3 22.8 → 26.6 (.25) → **28.3 (.5)**; Q4 @8192 24.2 → 27.8 (.5).
+- Spot (single runs, host path): Q3 22.8 â†’ 26.6 (.25) â†’ **28.3 (.5)**; Q4 @8192 24.2 â†’ 27.8 (.5).
 - PRE-EXISTING BUG found (not ours): **Q4_K_XL at 131072 ctx dies `expert cache: no slot free` on the host path even with IK2_CPU_FRAC unset** (pristine pre-df exe reproduces: 394 tier slots / 3072 experts too few at that KV size). Q4 needs smaller ctx on this card until tier math changes.
 
 ### A/B (sh_2032f2f4e0014jlfrtFXGNE3tc, bench-cpufrac.ps1)
-Arms: ctrl-a (frac unset) / 0.15 / 0.25 / 0.5 / ctrl-b, 6× --gen 256 each, Q3_K_XL 131072, env = live (IK2_POP_OUT=1, ROOM_MB=256, natural profile). Accept if median beats both controls beyond ±1.3%; watch no-slot-free, OOM, degenerate text. Logs: hill-climb\e6-*.log. Then: records + live-config decision (candidate env IK2_CPU_FRAC=<winner>).
+Arms: ctrl-a (frac unset) / 0.15 / 0.25 / 0.5 / ctrl-b, 6Ã— --gen 256 each, Q3_K_XL 131072, env = live (IK2_POP_OUT=1, ROOM_MB=256, natural profile). Accept if median beats both controls beyond Â±1.3%; watch no-slot-free, OOM, degenerate text. Logs: hill-climb\e6-*.log. Then: records + live-config decision (candidate env IK2_CPU_FRAC=<winner>).
 
-### E6 A/B verdict (2026-11-22): ACCEPT — IK2_CPU_FRAC=0.5, live config updated
+### E6 A/B verdict (2026-11-22): ACCEPT â€” IK2_CPU_FRAC=0.5, live config updated
 
 Curve (median of 6x --gen 256, Q3 @131072; env identical incl. IK2_POP_OUT=1, only IK2_CPU_FRAC varies):
 
@@ -375,22 +375,22 @@ Curve (median of 6x --gen 256, Q3 @131072; env identical incl. IK2_POP_OUT=1, on
 |---|---|---|---|---|---|---|---|---|
 | tok/s | 22.96 / 23.15 | 25.63 | 25.86 | 28.77 | **27.66 / 28.60 / 29.35 / 29.59 / 29.83** | 28.60 | 26.67 | 22.18 |
 
-Peak at 0.5: beats 0.4 by +2-4% and 0.6 by +2.6-4.3% (beyond +/-1.3% noise), beats controls by ~+24-29%. At 0.75/0.9 CPU saturates (0.45/0.61 ms a visit, 546.8/911.0 MiB a token on lane). At 0.5: 20944 experts, 309.6 MiB/token off PCIe, 0.35-0.39 ms/visit, prefill unchanged 42-44, no slot deaths/OOM. Session drift visible across 0.5 arms (27.66 -> 29.83, same env) — take ~29.5 as representative; controls re-run in same arms confirm the delta is real.
+Peak at 0.5: beats 0.4 by +2-4% and 0.6 by +2.6-4.3% (beyond +/-1.3% noise), beats controls by ~+24-29%. At 0.75/0.9 CPU saturates (0.45/0.61 ms a visit, 546.8/911.0 MiB a token on lane). At 0.5: 20944 experts, 309.6 MiB/token off PCIe, 0.35-0.39 ms/visit, prefill unchanged 42-44, no slot deaths/OOM. Session drift visible across 0.5 arms (27.66 -> 29.83, same env) â€” take ~29.5 as representative; controls re-run in same arms confirm the delta is real.
 
 Cumulative: 16.02 -> 19.05 (E1+E3) -> 23.06 (E7) -> ~29.6 (E6) = **+85%**. Live config `maya-inkling-2-mini.json` env now includes `"IK2_CPU_FRAC": "0.5"` (validated json.load). ON-mode accumulation order differs (not byte-identical); quality verified by coherent deterministic output on both quants + per-type selftests vs engine scalar (max rel err <=1.3e-7 on quantizable types). E6 opens a NEW two-bus ceiling (~36 tok/s ideal split; ~29.6 measured).
 
 ### E7 candidate (2026-11-22, zero-code): host-DMA path bench
 
-- Round-1 spot run: IK2_POP_OUT=1 (forces host MV path, ik2_main.cu:3840; misses use copy-engine cudaMemcpyAsync, no graph) → 22.6 tok/s single-run vs 18.9 graph same session. Hypothesis: DMA (24.3 GB/s) beats the device copy kernel enough to pay for graph loss. A/B 6-sample bench queued after E5-B round-2 gates. Also fold lever A (nvidia-smi VRAM breakdown during decode) into same session.
+- Round-1 spot run: IK2_POP_OUT=1 (forces host MV path, ik2_main.cu:3840; misses use copy-engine cudaMemcpyAsync, no graph) â†’ 22.6 tok/s single-run vs 18.9 graph same session. Hypothesis: DMA (24.3 GB/s) beats the device copy kernel enough to pay for graph loss. A/B 6-sample bench queued after E5-B round-2 gates. Also fold lever A (nvidia-smi VRAM breakdown during decode) into same session.
 
-### E5 round-1 result (2026-11-22): PREMISE WRONG for the default decode path — patch inert
+### E5 round-1 result (2026-11-22): PREMISE WRONG for the default decode path â€” patch inert
 
 The fixer implemented IK2_DF in the `exec` g_off branch, built, and passed all three byte-identical equivalence gates (DF=8, =4, unset; offload counters identical, 14976 picks = 39 tokens x 48 visits x 8). But it proved decode never runs that code:
 
 - `forward()` :3452 short-circuits every T==1 token when `g_off` -> `fast_token` -> `fast_token_launches`, captured as ONE CUDA graph: device-side `k::route_token` -> `k::off_fetch_plan` -> `k::off_fetch_copy` (ik2_main.cu:2461-2477), all on the MAIN stream `g_s`. No host routing, no D2H sync, `exec` runs only for prefill (T=22). Temporary instrumentation (since removed) confirmed exec's g_off branch fires for the prompt only.
-- The "host issue serialization" root cause above is therefore wrong for the bench config. Where the 17-vs-24.5 GiB/s gap actually lives (candidates): (1) per-byte efficiency of the SM copy kernel `off_fetch_copy` (device code reading pinned host memory over PCIe, typically below DMA copy-engine bandwidth), and/or (2) no overlap inside the graph — plan/copy/GEMM serialized on one stream, link idle during each visit's routing + expert GEMM window.
+- The "host issue serialization" root cause above is therefore wrong for the bench config. Where the 17-vs-24.5 GiB/s gap actually lives (candidates): (1) per-byte efficiency of the SM copy kernel `off_fetch_copy` (device code reading pinned host memory over PCIe, typically below DMA copy-engine bandwidth), and/or (2) no overlap inside the graph â€” plan/copy/GEMM serialized on one stream, link idle during each visit's routing + expert GEMM window.
 - Disposition of the inert patch: parked (default-off, byte-identical, zero risk), pending round-2 diagnosis of the REAL copy path. exe backup: build\Release\maya-ik2.pre-df.exe.
-- Next: diagnosis-only round on `k::off_fetch_plan`/`k::off_fetch_copy` (src/ik2/ik2_off.cuh) — mechanism, access width, grid, tag semantics (hand-slot-only vs ring scan, ik2_off.cuh:97-99), whether the fast path maintains W.use; then ranked levers with gain math before any further edit.
+- Next: diagnosis-only round on `k::off_fetch_plan`/`k::off_fetch_copy` (src/ik2/ik2_off.cuh) â€” mechanism, access width, grid, tag semantics (hand-slot-only vs ring scan, ik2_off.cuh:97-99), whether the fast path maintains W.use; then ranked levers with gain math before any further edit.
 
 ### Lane-off control + VERDICT (2026-11-22, lab-bench-nolane.log)
 - TRUE lane-off control (env -u IK2_CPU_FRAC, 6x gen 256): 9.89-9.90 tok/s all runs (graph path; cache stats print zeros).
@@ -507,7 +507,7 @@ The fixer implemented IK2_DF in the `exec` g_off branch, built, and passed all t
 - Honest speed costs (measured at 102K depth): prefill 3.6x slower (215 vs 781 tok/s - the 4-bit V unpack in the chunked prefill), deep decode ~2x slower (5.83 vs 11.39 tok/s); parity at short/16K workloads. The option suits capacity-tight setups that accept long-prompt prefill cost.
 - CAMPAIGN LEGACY: six real engine bugs fixed permanently (incl. the q_ld launch misalignment - the true degenerate-text cause - and the forward_prefill_sup >64-token routing); the --score teacher-forced instrument landed (default-off); the @tokens @file reader hardened (named errors, chunked read); two KV formats gated (K4V4/K8V4, both default-off, selftests live, lending composes with mixed row sizes).
 
-### OPTIONS-REMAINING follow-through: A (room sweep) + B (Q4_K_M) â€” both NEUTRAL/REJECT
+### OPTIONS-REMAINING follow-through: A (room sweep) + B (Q4_K_M) Ã¢â‚¬â€ both NEUTRAL/REJECT
 - A: Windows room/headroom sweep (IK2_ROOM_MB 64/128/256, 12x, lane OFF): medians 24.29/24.35/24.93, ranges overlap everywhere (+-4-5 pct); tier banners varied run-to-run (392-485 slots, 1.6-1.9 GiB) as desktop VRAM fluctuated at init, swamping the room effect. Verdict: keep ROOM 64; the headroom lever is exhausted (matches the lab sweep).
 - B: UD-Q4_K_M vs Q3_K_XL (12x each, live env, lane ON): Q3 median 28.39 (27.66-28.83) vs Q4M median 27.07 (24.62-27.44) = -4.6 pct. Mechanism: +22 pct expert bytes (16.6 vs 13.6 GB) -> more bytes per miss; the native-block decode advantage does not overcome it (2 pools vs 4; load 3.8 vs 2.1 s). Q4M's best run trails Q3's median - robust. Verdict: REJECT swap per the established rule; Q3_K_XL stays default; Q4M stays on disk as the quality-first option (~5 pct decode cost).
 - Remaining inventory (OPTIONS-REMAINING.md, unstarted): LM-head precision requant (fixer), int8/fp8 prefill GEMMs (labelled lossy), grouped 64-row M-block (bit-exact, +7 pct prefill prior), launch-fusion re-price, LM-head custom GEMV, hardware. Skill-checklist gaps: direct GEMM TFLOPS, needle at ~100 pct depth.
@@ -520,11 +520,11 @@ The fixer implemented IK2_DF in the `exec` g_off branch, built, and passed all t
 - Live config UNCHANGED (its explicit env keys now equal the code defaults except IK2_KT_WARPS=4 which is inert; could be dropped from the config - not done, harmless).
 ### Windows CPU vision live (2026-11-24, user directive "make the vision work on cpu on this box")
 
-- Build: tools/vision/inkling2v_patch.py reported 'inkling2v vision added' but changed nothing â€” the vendored llama.cpp (pinned 3cf03257f) already carried the code (idempotent script, per-anchor skip confirmed via git status clean + inkling2v present in tools/mtmd/*). cmake -S tools/vision -B build-vision-cpu -DGGML_CUDA=OFF -DSTRATA_VISION_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -> CPU backend only (ggml-cpu, /arch:AVX2 + FMA + F16C). Build exit 0, 4,686,336 B at build-vision-cpu/bin/Release/maya-vision.exe, copied to build-vision-cpu/bin/maya-vision.exe (the default resolver's first candidate).
+- Build: tools/vision/inkling2v_patch.py reported 'inkling2v vision added' but changed nothing Ã¢â‚¬â€ the vendored llama.cpp (pinned 3cf03257f) already carried the code (idempotent script, per-anchor skip confirmed via git status clean + inkling2v present in tools/mtmd/*). cmake -S tools/vision -B build-vision-cpu -DGGML_CUDA=OFF -DSTRATA_VISION_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -> CPU backend only (ggml-cpu, /arch:AVX2 + FMA + F16C). Build exit 0, 4,686,336 B at build-vision-cpu/bin/Release/maya-vision.exe, copied to build-vision-cpu/bin/maya-vision.exe (the default resolver's first candidate).
 - mmproj: hardlink models/mmproj-BF16.gguf -> Maya-data/models/inkling-2-mini/mmproj-BF16.gguf; 641,805,760 B; destination sha256 2C165C78...1A666E7 EXACT vs the HF pin (orchestrator-verified too).
-- End-to-end proof (server with the LIVE config, no vision block â€” the default resolves): banner 'images: the CPU encoder is on by default (...build-vision-cpu\bin\maya-vision.exe with mmproj-BF16.gguf); a "vision" block in the config overrides it' + 'images on'. 64x64 solid-red PNG -> 'A solid red square.' twice (3.4 s, 4.1 s), finish stop. VRAM flat (7802 -> 7816 MiB, 14 MiB allocator drift; encoder CUDA-free). Graceful CTRL_BREAK stop, exit 0, zero leftover processes.
+- End-to-end proof (server with the LIVE config, no vision block Ã¢â‚¬â€ the default resolves): banner 'images: the CPU encoder is on by default (...build-vision-cpu\bin\maya-vision.exe with mmproj-BF16.gguf); a "vision" block in the config overrides it' + 'images on'. 64x64 solid-red PNG -> 'A solid red square.' twice (3.4 s, 4.1 s), finish stop. VRAM flat (7802 -> 7816 MiB, 14 MiB allocator drift; encoder CUDA-free). Graceful CTRL_BREAK stop, exit 0, zero leftover processes.
 - Standalone encode check: 'READY 2304 / OK 4 4 1 57', emb.bin 36,884 B = 20 B header + 16 x 2304 F32 (16 image tokens for the 64x64 test geometry).
-- Artefacts are gitignored (models/ .gitignore:30, build-vision*/ :52) â€” the CODE default is what was committed/pushed (47dd834). No code change was needed for this box beyond 47dd834.
+- Artefacts are gitignored (models/ .gitignore:30, build-vision*/ :52) Ã¢â‚¬â€ the CODE default is what was committed/pushed (47dd834). No code change was needed for this box beyond 47dd834.
 - Deviations: patch idempotency (nothing to change); the first e2e harness searched '^ready: http' without re.M and burned its own timeout before the request (timings above are real); one-sentence answers at reasoning_effort=high.
 ### P4/P5/P3/P2 outcome (2026-11-24, items 2-5 of the remaining-options inventory)
 
@@ -639,8 +639,8 @@ QUALITY (511-position natural text; 2047-position confirmation for F=0.15):
 - Unpushed on ik2-tuned now: a749666, ddd44b1, 813368c, 38d7d5f, eeccc1c, 9682d36, f6f0f66, 8d483ba.
 ### Server-vs-bench gap closed: a stale exe in the live config (2026-11-25, user: "polystrata 30+ tok/s, our fork sub-20 through UI/endpoint")
 
-- ROOT CAUSE, proven by size and hash: the live config's `exe` was `build\maya-ik2.exe` = 10,032,128 B, sha256[:16] 4721E5CA7D9CB111 â€” byte-identical to `maya-ik2.pre-routerknobs.exe`, i.e. the served engine had neither `IK2_CACHE_BIAS` (0.15) nor `IK2_TAIL_SKIP` (4). Its miss rate was ~2x (21,520 vs 11,037 a run). Repointed to `build\Release\maya-ik2.exe` (10,072,576 B, BDF19AE052946DB2); backup `maya-inkling-2-mini.json.bak-preflight`; every other config field untouched. Acceptance: the startup banner now prints `cache bias: 0.15 â€¦` and `tail skip: ranks 5..8 â€¦`.
-- Effect: served decode went from 17.9-23.9 tok/s to **26.2-27.3** on the same box, and client wall-clock agrees with the engine's own `DONE â€¦ decode_ms` within 0.5 tok/s (so no client-side stall, no server withholding).
+- ROOT CAUSE, proven by size and hash: the live config's `exe` was `build\maya-ik2.exe` = 10,032,128 B, sha256[:16] 4721E5CA7D9CB111 Ã¢â‚¬â€ byte-identical to `maya-ik2.pre-routerknobs.exe`, i.e. the served engine had neither `IK2_CACHE_BIAS` (0.15) nor `IK2_TAIL_SKIP` (4). Its miss rate was ~2x (21,520 vs 11,037 a run). Repointed to `build\Release\maya-ik2.exe` (10,072,576 B, BDF19AE052946DB2); backup `maya-inkling-2-mini.json.bak-preflight`; every other config field untouched. Acceptance: the startup banner now prints `cache bias: 0.15 Ã¢â‚¬Â¦` and `tail skip: ranks 5..8 Ã¢â‚¬Â¦`.
+- Effect: served decode went from 17.9-23.9 tok/s to **26.2-27.3** on the same box, and client wall-clock agrees with the engine's own `DONE Ã¢â‚¬Â¦ decode_ms` within 0.5 tok/s (so no client-side stall, no server withholding).
 - Decomposition (all measured, `nvidia-smi -lms 200` shows GPU at 88-93 pct, SM 1935 MHz, i.e. busy, not host-stalled):
 
 | step | tok/s | mechanism |
@@ -652,8 +652,8 @@ QUALITY (511-position natural text; 2047-position confirmation for F=0.15):
 | temp 0 vs 1.0 vs streamed | +-0.2 | no material effect |
 | first request after start | -3 | cold graphs/kernels |
 
-- Code-read facts (for any future work): the server adds ONLY `--serve` to argv (`serve/server.py:1124`); one `GEN` line per request, the engine emits one `T` per token and the server yields from it; sampling is in the engine's C++ host code (`pick`/`pick_top`, ik2_main.cu:7727-7763). With `IK2_CPU_FRAC>0` (live 0.5) `forward()` refuses the fast-token path (4231-4232) and maps `kCand -> kLogits` (4236), so **every sampled token copies all 200,058 logits to the host** â€” measured cost <=1 tok/s. Python's `thinking: N of max M, X tok/s` is `generated/(now-first_token)` (server.py:4343), prefill excluded.
-- Latent bug hit twice (not the user's symptom): CLI under the FULL live env dies `expert cache: no slot free (slots 8, active 8 â€¦)` (ik2_main.cu:995) when the tier lands at 326 slots and pool 0 is the floor-8 pool. That is the known pool-floor-8 issue; it blocks a clean live-env CLI reference.
+- Code-read facts (for any future work): the server adds ONLY `--serve` to argv (`serve/server.py:1124`); one `GEN` line per request, the engine emits one `T` per token and the server yields from it; sampling is in the engine's C++ host code (`pick`/`pick_top`, ik2_main.cu:7727-7763). With `IK2_CPU_FRAC>0` (live 0.5) `forward()` refuses the fast-token path (4231-4232) and maps `kCand -> kLogits` (4236), so **every sampled token copies all 200,058 logits to the host** Ã¢â‚¬â€ measured cost <=1 tok/s. Python's `thinking: N of max M, X tok/s` is `generated/(now-first_token)` (server.py:4343), prefill excluded.
+- Latent bug hit twice (not the user's symptom): CLI under the FULL live env dies `expert cache: no slot free (slots 8, active 8 Ã¢â‚¬Â¦)` (ik2_main.cu:995) when the tier lands at 326 slots and pool 0 is the floor-8 pool. That is the known pool-floor-8 issue; it blocks a clean live-env CLI reference.
 - Levers left for interactive speed, in order: (1) free VRAM before start (a bigger tier is worth ~2 tok/s, and it is the only way back toward 30); (2) decouple the Python server's per-token work (batched detokenise / lower priority) for ~2 tok/s; (3) GPU-side sampling to skip the 200K-logit host copy at temp>0 (~1 tok/s, needs a sampling kernel).
 ### Windows: speed that falls with context, and the cancel-then-resend stall (2026-11-25, user report)
 
@@ -716,18 +716,18 @@ End-to-end after both (real socket close, not a pooled connection): next request
 - The read-only ISA audit lane was cancelled on the user's order before producing any SASS data.
 ### Lab cross-layer prefetch (IK2_XPF): built, gated, DROPPED (2026-11-25, user asked to spend the idle link)
 
-- Attempt: 3 files, +412 lines (`src/ik2/ik2_off.cuh` +18, `ik2_off.cu` +110, `ik2_main.cu` +284) â€” profile-ranked plan kernel, staging-only copies on `g_cs`, producer/consumer hooks. Default-off byte-identical PASS (8/8 `generated:` lines identical; `--score` both 511 positions mean NLL 2.855532, PPL 17.3837). Reverted; saved on the lab as `/tmp/xpf-attempt.patch`; `lab-pf` has zero commits.
-- ON mode crashed: `cudaStreamSynchronize(g_s): illegal memory access` â€” experts with `nopin[e]` have no bytes in the pinned base (they live only in the file mapping `Ly.fh`), so the copy dereferenced unregistered pages.
+- Attempt: 3 files, +412 lines (`src/ik2/ik2_off.cuh` +18, `ik2_off.cu` +110, `ik2_main.cu` +284) Ã¢â‚¬â€ profile-ranked plan kernel, staging-only copies on `g_cs`, producer/consumer hooks. Default-off byte-identical PASS (8/8 `generated:` lines identical; `--score` both 511 positions mean NLL 2.855532, PPL 17.3837). Reverted; saved on the lab as `/tmp/xpf-attempt.patch`; `lab-pf` has zero commits.
+- ON mode crashed: `cudaStreamSynchronize(g_s): illegal memory access` Ã¢â‚¬â€ experts with `nopin[e]` have no bytes in the pinned base (they live only in the file mapping `Ly.fh`), so the copy dereferenced unregistered pages.
 - Measured (graph token path only; POP_OUT unset, CPU_FRAC=0, because the live path cannot run XPF), one run each, gen 39:
 
 | arm | tok/s | link traffic | prefetch copies | staging share of picks |
 |---|---|---|---|---|
-| control | 11.52 | 70.3 MiB/token | â€” | 4.2 pct |
+| control | 11.52 | 70.3 MiB/token | Ã¢â‚¬â€ | 4.2 pct |
 | IK2_XPF=8 | 4.88 | 1534.6 MiB/token | 354.1/token | 1.7 pct |
 | IK2_XPF=16 | 4.42 | 1789.1 MiB/token | 422.9/token | 1.8 pct |
 
-- WHY: 48 visits x 8 experts x ~3.9 MiB = ~1.5 GiB/token, 22x the control's traffic; the static profile's top-non-resident ranking hit the actual picks only ~2 pct of the time. The idle-link budget is ~18 ms/token which at ~0.63 ms/expert is ~28 experts/token = **0.6 per visit** â€” N=8 is 13x over budget, so even a perfect predictor could not fit.
-- STRUCTURAL FINDINGS worth keeping: (1) `IK2_DF` (decode prefetch, staging-only, non-blocking) exists and is DEAD under every live config â€” `forward()` routes T=1 to `fast_token()` only if `(g_fast||g_off) && T==1 && g_pop.empty() && g_cpu_frac <= 0`, and the live config sets both `IK2_POP_OUT` and `IK2_CPU_FRAC=0.5`, so decode runs the host token path which fetches each miss with `EC.get()` and uses no staging ring. (2) The profile format is usable: `int32 n_layer, int32 E, uint64 counts[n_layer*E]` (24 x 128 here), already read by `IK2_WARM`. (3) Reviving prefetch would need: hook the `g_mv` host token path, never copy `nopin[e]` experts through the pinned base, and cap by a bytes budget (<=1 expert/visit).
+- WHY: 48 visits x 8 experts x ~3.9 MiB = ~1.5 GiB/token, 22x the control's traffic; the static profile's top-non-resident ranking hit the actual picks only ~2 pct of the time. The idle-link budget is ~18 ms/token which at ~0.63 ms/expert is ~28 experts/token = **0.6 per visit** Ã¢â‚¬â€ N=8 is 13x over budget, so even a perfect predictor could not fit.
+- STRUCTURAL FINDINGS worth keeping: (1) `IK2_DF` (decode prefetch, staging-only, non-blocking) exists and is DEAD under every live config Ã¢â‚¬â€ `forward()` routes T=1 to `fast_token()` only if `(g_fast||g_off) && T==1 && g_pop.empty() && g_cpu_frac <= 0`, and the live config sets both `IK2_POP_OUT` and `IK2_CPU_FRAC=0.5`, so decode runs the host token path which fetches each miss with `EC.get()` and uses no staging ring. (2) The profile format is usable: `int32 n_layer, int32 E, uint64 counts[n_layer*E]` (24 x 128 here), already read by `IK2_WARM`. (3) Reviving prefetch would need: hook the `g_mv` host token path, never copy `nopin[e]` experts through the pinned base, and cap by a bytes budget (<=1 expert/visit).
 - Lab restored: `build/maya-ik2` rebuilt from `a666e9d`, kernels test all passed, server up, `/v1/models` 200.
 ### Lab CPU_FRAC sweep 0.5 -> 1.0 (2026-11-25, user directive "sweep cpu frac from 0.5 to 1")
 
@@ -905,7 +905,7 @@ Depth trend (same binary, CLI, --gen 1, live knobs):
 
 Provenance (engine lines, back-to-back GPU-exclusive, 19:37-20:07): `prompt: 99674 tokens in 1064.98 s (93.6 tok/s)` vs `prompt: 99674 tokens in 710.10 s (140.4 tok/s)`. OFF reproduces the server-side 93.1.
 
-MECHANISM (why super-linear): `Tq = lg_cap / (H * nk_ub)` so `Tq ∝ 1/nk`; blocks per pass `∝ nk`; the prefix fp8->f16 unpack runs ONCE PER BLOCK (`main.cu:1992-2008`) and is O(nk) per block => O(nk^2) unpack traffic per pass. Halving Tq halves that quadratic term as well as the score bytes and doubles tile fill. At 20.6k the GEMMs dominate; at 100k the unpack dominates. The gate therefore does part of A2's job (the per-block re-unpack) for free.
+MECHANISM (why super-linear): `Tq = lg_cap / (H * nk_ub)` so `Tq âˆ 1/nk`; blocks per pass `âˆ nk`; the prefix fp8->f16 unpack runs ONCE PER BLOCK (`main.cu:1992-2008`) and is O(nk) per block => O(nk^2) unpack traffic per pass. Halving Tq halves that quadratic term as well as the score bytes and doubles tile fill. At 20.6k the GEMMs dominate; at 100k the unpack dominates. The gate therefore does part of A2's job (the per-block re-unpack) for free.
 
 Tq proof (IK2_SCFP16_LOG): 8192 pass 341 -> 512 (25 -> 16 blocks); 40k deepest chunk 69 -> 139 (16 -> 8); 100k Tq 28 -> 56, blocks 49 -> 25.
 
@@ -965,8 +965,8 @@ CHUNK SWEEP, 99,674 tokens, shipped env (`IK2_SCFP16=1`, `IK2_SC_MB=512`), GPU-e
 | 2048 (shipped) | 548.64 s | 181.7 | 112 | 13 | 501 / 2.0 GiB | 364.6 GiB | 96,686 |
 | 3072 | 539.93 s | 184.6 | 112 | 13 | 419 / 1.7 GiB | 279.8 GiB | 74,009 |
 | **4096** | **528.23 s** | **188.7** | 112 | 13 | 307 / 1.2 GiB | 246.2 GiB | 64,731 |
-- 4096 is **+3.7 pct** over the shipped 2048; 1024 is âˆ’10.4 pct. Control reproduced 548.49 s â†’ 548.64 s (0.03 pct).
-- Tq is identical (112) in every arm, so this isolates per-pass overhead, and the mechanism is expert traffic: larger chunks mean fewer passes and far fewer expert copies (364.6 â†’ 246.2 GiB), which outweighs the tier shrink 501 â†’ 307 (a chunk sets `Tm`, so the pass scratch eats the tier).
+- 4096 is **+3.7 pct** over the shipped 2048; 1024 is Ã¢Ë†â€™10.4 pct. Control reproduced 548.49 s Ã¢â€ â€™ 548.64 s (0.03 pct).
+- Tq is identical (112) in every arm, so this isolates per-pass overhead, and the mechanism is expert traffic: larger chunks mean fewer passes and far fewer expert copies (364.6 Ã¢â€ â€™ 246.2 GiB), which outweighs the tier shrink 501 Ã¢â€ â€™ 307 (a chunk sets `Tm`, so the pass scratch eats the tier).
 - 4096 loads fine at chunk 4096; the OOM boundary is 8192 with the 1 GiB of score buffers.
 
 DEEP-TOKEN PROFILE (nsys `--trace=cuda --delay 600 --duration 60` over `--gen 1200`; the window was verified 100 pct decode via 706 LM-head instances; a first capture that mixed prefill tail was discarded):
@@ -978,15 +978,15 @@ DEEP-TOKEN PROFILE (nsys `--trace=cuda --delay 600 --duration 60` over `--gen 12
 | dense projections (qkv/wo/router/out) | 10.38 | 12.2 | 345 |
 | routing/loop gates/tail/conv/rms/combine | 4.06 | 4.8 | 579 |
 | kernels total | 81.33 | 95.7 | 1332 |
-| gap (wall âˆ’ kernels) | 3.65 | 4.3 | â€” |
+| gap (wall Ã¢Ë†â€™ kernels) | 3.65 | 4.3 | Ã¢â‚¬â€ |
 - Host launch API is 5.9 ms/token (940,439 `cudaLaunchKernel` in 60 s) but fully hidden behind 50.8 s of `cudaStreamSynchronize`: the host waits on the GPU.
-- **Verdict: launch/occupancy-bound.** Expert picks run at 72.5 Âµs a pick for 11.3 MFLOP and ~2.9 MB of weights = 156 GFLOPS (2.3 pct of peak) and 40 GB/s (20 pct of HBM), across 117 launches of ~6.5 picks each, ~250 Âµs apiece. Attention A2S is ~20 GB/s and ~60 GFLOPS. Only the LM head approaches a roofline (36 GB/s, 18 pct of HBM). GPU busy 95.7 pct, so the 4.3 pct idle is launch ramp (1332 Ã— ~2.7 Âµs).
-- Therefore slot-batching (32 slots a launch) should roughly halve the expert floor â‰ˆ âˆ’14 ms/token (âˆ’16 pct of the deep token) â€” the largest remaining item outside attention. Kernel-driven row tables alone are worth ~3-4 ms (the size of the gap) unless they also remove the per-visit routing D2H.
+- **Verdict: launch/occupancy-bound.** Expert picks run at 72.5 Ã‚Âµs a pick for 11.3 MFLOP and ~2.9 MB of weights = 156 GFLOPS (2.3 pct of peak) and 40 GB/s (20 pct of HBM), across 117 launches of ~6.5 picks each, ~250 Ã‚Âµs apiece. Attention A2S is ~20 GB/s and ~60 GFLOPS. Only the LM head approaches a roofline (36 GB/s, 18 pct of HBM). GPU busy 95.7 pct, so the 4.3 pct idle is launch ramp (1332 Ãƒâ€” ~2.7 Ã‚Âµs).
+- Therefore slot-batching (32 slots a launch) should roughly halve the expert floor Ã¢â€°Ë† Ã¢Ë†â€™14 ms/token (Ã¢Ë†â€™16 pct of the deep token) Ã¢â‚¬â€ the largest remaining item outside attention. Kernel-driven row tables alone are worth ~3-4 ms (the size of the gap) unless they also remove the per-visit routing D2H.
 
 Deviations: the verification answer was empty (reasoning ate the 128-token budget); the first nsys window mixed 13.7 s of prefill tail and was re-run; no build this round (so the kernels-test gate is vacuous); tree clean at `0b2ee38`, server restored on the live config (md5 `9f7c57ef`), no `--chunk` in the config, downtime 63 m 43 s.
 ### Slot batching: not applicable, and chunk 4096 is free on decode (2026-11-27, lab, branch lab-a2 @ 0b2ee38)
 
-SLOT BATCHING (`IK2_SLOTB`) WAS NOT BUILT â€” the premise was falsified before any code:
+SLOT BATCHING (`IK2_SLOTB`) WAS NOT BUILT Ã¢â‚¬â€ the premise was falsified before any code:
 - The 117 expert launches are already per-visit batches: 48 visits/token, ~58 gate_up + ~59 down, ~1.2 launches a visit, 6.5 picks each. Grid is `(F/(WARPS*ROWS)) x picks` (kernels.cu:7867) = ~103 x 6.5 = **670 blocks per launch = 45 waves across the 15 SMs**. The launch is not starved; more rows cannot buy occupancy.
 - The total prize for cutting launches is the measured inter-kernel gap: **3.65 ms/token = 4.3 pct**. GPU busy 95.7 pct.
 - A 32-slot batch cannot be constructed at T=1: only a visit's K=8 picks share an input vector, and visits are strictly sequential (layer L+1's hidden is layer L's MoE output).
@@ -999,7 +999,7 @@ CHUNK 4096 IS FREE ON DEEP DECODE (99,674 tokens, shipped env, `IK2_AT2S=1`, `--
 |---|---|---|---|---|---|---|
 | 2048 | 548.42 s | 181.7 | 10.63 s | 83.70 | 501 / 2.0 GiB | 3,396 |
 | **4096** | **527.90 s** | **188.8** | 10.65 s | 83.86 | 307 / 1.2 GiB | 5,634 |
-- Prefill âˆ’20.5 s (âˆ’3.7 pct), decode +0.16 ms/token (+0.2 pct, noise), generated tokens identical. The tier falls 501 -> 307 and decode misses rise 66 pct, yet decode does not care â€” the extra misses overlap compute. Reproduced twice (528.23 s in the sweep, 527.90 s here).
+- Prefill Ã¢Ë†â€™20.5 s (Ã¢Ë†â€™3.7 pct), decode +0.16 ms/token (+0.2 pct, noise), generated tokens identical. The tier falls 501 -> 307 and decode misses rise 66 pct, yet decode does not care Ã¢â‚¬â€ the extra misses overlap compute. Reproduced twice (528.23 s in the sweep, 527.90 s here).
 - ENABLED: config `args` now `--model ... --max-context 131072 --drafting off --chunk 4096`, backup `maya-inkling-2-mini-lab.json.bak-pre-chunk4096`, config md5 `9f7c57ef...` -> **`43b9530064da3ed6384024acd328053d`**. Server stopped 51 s, ready 22 s, engine cmdline verified, `/v1/models` 200, live completion `'OK'`, GPU 7889/216 MiB.
 
 Gates (third attempt, after two invalidated by stale exported env): greedy `de1aa7dbdeb2be5a`, `--score --chunk 1` payload `1c874e32e7023ab4`, NLL 2.754963. Tree clean at `0b2ee38`, no build this round, downtime 36 min 18 s.
@@ -1024,14 +1024,14 @@ Per visit (48/token): ~3.9 `mv_q8p` + ~2.3 `gemv2T` + ~1 `mv_blocks` = ~7 launch
 
 WHY IT CLOSED:
 - Largest matrix (wq/wgate 2304x2304 Q8 = 5.6 MB) takes 34.3 us => **163 GB/s = 85 pct of HBM peak**. At the roofline; nothing to win.
-- The same launch also re-reads `x` (21 MB vs 5.6 MB of weights) but `x` is 9.2 KB and L2-resident: the pairing kernel halved those reads and changed **nothing** (even 0.2 pct slower) â€” L2 was never the limiter.
+- The same launch also re-reads `x` (21 MB vs 5.6 MB of weights) but `x` is 9.2 KB and L2-resident: the pairing kernel halved those reads and changed **nothing** (even 0.2 pct slower) Ã¢â‚¬â€ L2 was never the limiter.
 - Only slack: small matrices (wk/wv 1.9 MB => 55 GB/s, 2 of 7 launches) and the launch ramp, whose entire budget is the measured 3.65 ms/token inter-kernel gap. A 5->1 descriptor fusion of the per-visit projections (192 of 345 launches) can reach only a fraction of that = **<= 0.6 pct**.
-- `mv_blocks` (47 launches, 2.6 ms) already shares `x` across ROWS inside a warp (`row_dot_2`) â€” it is the already-done version of this idea, and runs at 25-40 GB/s only because its matrices are small.
+- `mv_blocks` (47 launches, 2.6 ms) already shares `x` across ROWS inside a warp (`row_dot_2`) Ã¢â‚¬â€ it is the already-done version of this idea, and runs at 25-40 GB/s only because its matrices are small.
 
-GATES (on the corrected build; a first build had a template-placement error and ran a stale binary â€” nothing from it used):
+GATES (on the corrected build; a first build had a template-placement error and ran a stale binary Ã¢â‚¬â€ nothing from it used):
 - `ik2_kernels_test` all passed, gate unset and `IK2_DPB=1`.
 - Identity OFF: greedy `de1aa7dbdeb2be5a`, score payload `1c874e32e7023ab4`, NLL 2.754963. Identity ON: identical, 511 positions, 0 top-1 divergences, max |dlp| exactly 0.
-- Speed, prompt65 `--gen 256`, 6 rotated interleaved rounds: OFF median 14.105 s (18.08 tok/s) vs ON 14.135 s (18.05); five of six paired deltas negative. Secondary 20.6k arm `--gen 128`: 7.98 vs 8.01 s, prefill 75.27 vs 75.32 s â€” same -0.4 pct direction.
+- Speed, prompt65 `--gen 256`, 6 rotated interleaved rounds: OFF median 14.105 s (18.08 tok/s) vs ON 14.135 s (18.05); five of six paired deltas negative. Secondary 20.6k arm `--gen 128`: 7.98 vs 8.01 s, prefill 75.27 vs 75.32 s Ã¢â‚¬â€ same -0.4 pct direction.
 
 State: no commit, tree clean at `0b2ee38`, identity re-verified on the rebuilt binary; server UP on 8095 (ready 21 s, `/v1/models` 200, `content='OK'`), config md5 `43b9530064da3ed6384024acd328053d` unchanged, no `IK2_DPB`, `--chunk 4096` in force, GPU 7891 MiB / 0 pct. Downtime 35 min 16 s.
 
@@ -1054,16 +1054,16 @@ ROOFLINE VERDICT: a full instance at 40k moves 61.4 MB of fp8 K+V in 1425 us = 4
 
 THE ONE PLAUSIBLE LEVER, TESTED AND SHUT: `P = min(128, nk/64)` is at its cap for any context above ~8,192 keys, so a deep launch is 8 kv-heads x 128 = 1024 blocks and, at `__launch_bounds__(128,4)`, only 16 of an SM's 64 warps. `IK2_AT3=1` raised the cap to 512 (4096 blocks), decode path only. Measured at 40k, `--gen 128`, 3 OFF / 3 ON interleaved: OFF median 8.66 s = **68.2 ms/token**, ON 8.73 s = **68.7 ms/token** => **-0.8 pct (ON slower)**. 4x the blocks moved nothing: it is bound INSIDE the warp, not by launch parallelism. Reverted, no commit, tree clean at `0b2ee38`.
 
-A2S REFERENCE AT DEPTH: `IK2_AT2S=0` = 13.59 s = **107.0 ms/token** at 40k, so A2S is worth **-38.8 ms/token (-36 pct)** there â€” the family it replaced was far larger than what is left in it.
+A2S REFERENCE AT DEPTH: `IK2_AT2S=0` = 13.59 s = **107.0 ms/token** at 40k, so A2S is worth **-38.8 ms/token (-36 pct)** there Ã¢â‚¬â€ the family it replaced was far larger than what is left in it.
 
 GATES: build clean; `ik2_kernels_test` all passed unset and with `IK2_AT3=1`; identity OFF and ON both greedy `de1aa7dbdeb2be5a`, score payload `1c874e32e7023ab4`, NLL 2.754963. NOTE the `--score --chunk 1` gate is blind to this knob by construction (nk <= 512 => P <= 8 in both modes), which is why both matched; the depth arms' greedy streams were identical (`e3830cb138` in 5 of 6 runs, one OFF run differed `1c15a89ca9` from the known CPU-lane nondeterminism, and all three ON runs matched OFF).
 
 STATE: server UP on 8095, live config md5 `43b9530064da3ed6384024acd328053d` unchanged, no `IK2_AT3`, `--chunk 4096`, `/v1/models` 200, live completion `'OK'`, GPU 7891 MiB / 0 pct. Downtime 72 min 30 s.
 
-WHAT REMAINS, PRICED: not parallelism, not retiling â€” the 32-lane per-key dot with a warp reduction IS the algorithm at ~1.6 MAC/instr. Reaching it needs a **prefill-style key x head tile kernel for the 8 full layers only** (fp8 K/V decoded into shared, matmul-shaped inner loop, changed online-softmax grouping) â€” a rewrite gated numerically like A2S, not a session's edit. Best case ~28.5 ms -> ~10 ms of an 83.9 ms deep token (~20 pct).
-### Full-layer tiled decode attention, attempt 1 (AT4): 11 pct, not 25 â€” reverted, cause named (2026-11-27, lab, branch lab-a2 @ 0b2ee38)
+WHAT REMAINS, PRICED: not parallelism, not retiling Ã¢â‚¬â€ the 32-lane per-key dot with a warp reduction IS the algorithm at ~1.6 MAC/instr. Reaching it needs a **prefill-style key x head tile kernel for the 8 full layers only** (fp8 K/V decoded into shared, matmul-shaped inner loop, changed online-softmax grouping) Ã¢â‚¬â€ a rewrite gated numerically like A2S, not a session's edit. Best case ~28.5 ms -> ~10 ms of an 83.9 ms deep token (~20 pct).
+### Full-layer tiled decode attention, attempt 1 (AT4): 11 pct, not 25 Ã¢â‚¬â€ reverted, cause named (2026-11-27, lab, branch lab-a2 @ 0b2ee38)
 
-Design (as validated by arithmetic in the prior session): kill the per-key cross-lane reduction â€” Phase A lane-owns-a-key for the score dot (no shuffles in the loop), Phase B one xor-max + one sum per 32 keys per head, Phase C lane-owns-dims PV with the 3 heads sharing V reads. Predicted 129 -> ~38 warp-instructions per (key, head) and ~96x fewer serialized reductions => 1425 -> 600-700 us per full visit.
+Design (as validated by arithmetic in the prior session): kill the per-key cross-lane reduction Ã¢â‚¬â€ Phase A lane-owns-a-key for the score dot (no shuffles in the loop), Phase B one xor-max + one sum per 32 keys per head, Phase C lane-owns-dims PV with the 3 heads sharing V reads. Predicted 129 -> ~38 warp-instructions per (key, head) and ~96x fewer serialized reductions => 1425 -> 600-700 us per full visit.
 
 Built: `attn_split_at4_kernel<KVT,R>` (+170 lines src/ik2/ik2_kernels.cu), gate `IK2_AT4=1` default OFF, dispatch `!kv4 && !kv4k && H%Hkv==0 && R<=4 && d_rel<=32 && window==(1<<30) && nk>=1024`; partials layout and `attn_combine_kernel` untouched; sliding visits and prefill excluded by construction. Tests +79 lines (`test_attn_decode_at4`, H=24/KV=8, nk 2500/5000, ring, f16+fp8).
 
@@ -1074,17 +1074,17 @@ MEASURED (40k, --gen 128, live knobs, 3 OFF / 3 ON interleaved):
 | ON | 8.48 s (14.97 tok/s) | 66.77 |
 => **-1.26 ms/token (-1.85 pct of the token) = -11.1 pct off the 11.40 ms full-visit total.** Prefill identical. Shallow control flat (14.16 vs 14.17 s; nk=65 < 1024 so the kernel never runs). In the 10-25 pct band => reverted, no commit, not enabled. Patch kept at `/tmp/at4-kernel.diff`.
 
-CORRECTNESS: the double-precision arbiter gives worst 0.01 of tolerance for BOTH at2 and at4, at 2500/5000 keys, ring path, f16 and fp8 â€” the new kernel is numerically as good. Depth greedy streams identical (`e3830cb138`). NOTE the `--score --chunk 4096` arm is BLIND here: it runs the prefill attention path, so it proves nothing about a decode-only kernel.
+CORRECTNESS: the double-precision arbiter gives worst 0.01 of tolerance for BOTH at2 and at4, at 2500/5000 keys, ring path, f16 and fp8 Ã¢â‚¬â€ the new kernel is numerically as good. Depth greedy streams identical (`e3830cb138`). NOTE the `--score --chunk 4096` arm is BLIND here: it runs the prefill attention path, so it proves nothing about a decode-only kernel.
 
 WHY THE ARITHMETIC MISSED (named):
 1. Phase A's scattered reads: a warp-instruction now has 32 lanes reading 16 B each from 32 different 128-B key rows (768-B stride) => 32 sectors per instruction, ~2x sector traffic for the same useful bytes, 32 outstanding requests. at2 read one key's row contiguously (perfect coalescing).
-2. Phase C's serial tail: 32 sequential iterations per group, each with 3 shfl broadcasts per head and one 128-B V row â€” a dependency chain, where at2 processed 4 keys per warp iteration with K and V at the same offset and four warps interleaving.
+2. Phase C's serial tail: 32 sequential iterations per group, each with 3 shfl broadcasts per head and one 128-B V row Ã¢â‚¬â€ a dependency chain, where at2 processed 4 keys per warp iteration with K and V at the same offset and four warps interleaving.
 Conclusion: the kernel was NOT instruction-issue-bound; it is request/latency-bound, which an instruction count cannot see.
 
-NEXT ATTEMPT IF FUNDED (fixer's, agreed): same Phase A/B/C but stage the 32 keys through shared memory (32 x 128 B = 4 KB per warp, written scattered / read coalesced) and have Phase C take 2-4 keys per iteration with their V rows pre-staged â€” removes both new stalls while keeping the reduction win. Do NOT re-run the same kernel.
+NEXT ATTEMPT IF FUNDED (fixer's, agreed): same Phase A/B/C but stage the 32 keys through shared memory (32 x 128 B = 4 KB per warp, written scattered / read coalesced) and have Phase C take 2-4 keys per iteration with their V rows pre-staged Ã¢â‚¬â€ removes both new stalls while keeping the reduction win. Do NOT re-run the same kernel.
 
 Gate-OFF identity intact: greedy `de1aa7dbdeb2be5a`, `--score --chunk 1` `1c874e32e7023ab4`, NLL 2.754963. Tree clean at `0b2ee38`; server UP on 8095, config md5 `43b9530064da3ed6384024acd328053d`, no `IK2_AT4`, downtime 42 min 00 s.
-### Full-layer tiled decode attention, attempt 2: shared-memory staging is 9.7 pct SLOWER â€” the approach is closed (2026-11-27, lab, branch lab-a2 @ 0b2ee38)
+### Full-layer tiled decode attention, attempt 2: shared-memory staging is 9.7 pct SLOWER Ã¢â‚¬â€ the approach is closed (2026-11-27, lab, branch lab-a2 @ 0b2ee38)
 
 The fp8 fault was a one-liner: `v_load4<uint8_t>`'s fast path is `__ldg` (global pointers only) and the staged branch handed it a SHARED pointer. Fixed with a shared-safe reader used in the staged path only (`k_load4_sh`, plain dereference + the same `e4m3fnx2_to_f2` decode); `v_load4` untouched. Tile, 144-B stride, 16-B cooperative store and the 4-key Phase C all kept.
 
@@ -1099,11 +1099,11 @@ Tests (both gate states): `ok at4: 2500 keys (f16/fp8) 0.01 | 5000 keys 0.01 | r
 
 | variant | full-visit attention | vs at2 |
 |---|---|---|
-| at2 (live) | 11.40 ms | â€” |
+| at2 (live) | 11.40 ms | Ã¢â‚¬â€ |
 | unstaged at4 | **10.14 ms** | **-11.1 pct** (best measured, never shipped) |
 | staged at4 | ~17.9 ms | +57 pct |
 
-WHY STAGING LOSES, and why this closes the approach rather than the implementation: the tile buys coalescing but costs **26,592 B of static shared per block = 3 blocks/SM = 12 warps of 64, against at2's 4 blocks/16 warps** â€” 25 pct of the resident warps â€” plus ~70 extra instructions per 32-key group (8 cooperative loads, 8 16-B shared stores, a `__syncwarp()`, 32 shared reads at a 4-way bank conflict). In a stall-bound kernel the warps ARE the resource: spending a quarter of them to fix a request pattern that the stall was not caused by cannot pay. Any future attempt at these 8 visits must not use shared staging.
+WHY STAGING LOSES, and why this closes the approach rather than the implementation: the tile buys coalescing but costs **26,592 B of static shared per block = 3 blocks/SM = 12 warps of 64, against at2's 4 blocks/16 warps** Ã¢â‚¬â€ 25 pct of the resident warps Ã¢â‚¬â€ plus ~70 extra instructions per 32-key group (8 cooperative loads, 8 16-B shared stores, a `__syncwarp()`, 32 shared reads at a 4-way bank conflict). In a stall-bound kernel the warps ARE the resource: spending a quarter of them to fix a request pattern that the stall was not caused by cannot pay. Any future attempt at these 8 visits must not use shared staging.
 
 State: no commit, tree clean at `0b2ee38`, kernel and test reverted and rebuilt, identity re-gated exact. Patch kept outside git at `/tmp/at4-smem.diff` (17,477 B) alongside `/tmp/at4-kernel.diff`. Server UP on 8095, `/v1/models` 200, `content='OK'`, env `IK2_AT2S=1 IK2_SCFP16=1 IK2_SC_MB=512`, no `IK2_AT4`, `--chunk 4096`, config md5 `43b9530064da3ed6384024acd328053d`, GPU 7891 MiB. Downtime 34 min 8 s.
 
@@ -1114,7 +1114,7 @@ THE DEFECT (found in the CPU-lane quality gate, 2026-11-25): `IK2_CACHE_BIAS` an
 
 THE FIX (commit `8a53ba7`, then gated by `d77e58b`): `Layer` gains `cheap_d/cheap_h`; `route_tables()` builds `cheap = resident OR lane-served`, mirroring the splitter exactly (misses sorted by expert id, first `ceil(share x n_miss)` go to the lane, using the splitter's own moving `g_cpu_share`). The bias rewrites `probs_k` from it; `tail_seed`, `tail_apply`'s keep test and `route_token_kernel`'s inline tail use `resid | cheap` (the weight-0 placeholder still prefers a genuinely resident expert). `IK2_CPU_FRAC=0` or no pool => `cheap == residency` => old behaviour exactly.
 
-GATE `IK2_KNOB_CHEAP` (default OFF, commit `d77e58b`): `cheap_d/cheap_h` are ALLOCATED ONLY UNDER THE GATE, so when off the call sites get `nullptr` and the kernels fall back to `resid_d` alone â€” no residency-shaped stand-in, no leftover cost. Banner only when on. Live config does not name it (md5 `43b9530064da3ed6384024acd328053d` unchanged).
+GATE `IK2_KNOB_CHEAP` (default OFF, commit `d77e58b`): `cheap_d/cheap_h` are ALLOCATED ONLY UNDER THE GATE, so when off the call sites get `nullptr` and the kernels fall back to `resid_d` alone Ã¢â‚¬â€ no residency-shaped stand-in, no leftover cost. Banner only when on. Live config does not name it (md5 `43b9530064da3ed6384024acd328053d` unchanged).
 
 MEASURED (prompt65 `--gen 256`, live env, 6 rotated rounds; quality `--score prefill-tokens-512.txt --chunk 1`, 511 positions, lane-off reference 2.853193):
 
@@ -1125,7 +1125,7 @@ MEASURED (prompt65 `--gen 256`, live env, 6 rotated rounds; quality `--score pre
 
 ON is **8.76 pct SLOWER** and buys **-0.054 NLL** (previous round: -0.037, flips 19.8 -> 15.7 pct; the split feedback is timing-driven so the digit does not reproduce, and the doc records both rounds).
 
-WHY IT CANNOT PAY: at `CPU_FRAC=1.0` the lane serves nearly every miss, so under the corrected predicate the bias correctly goes to ~0 and tail-skip stops dropping â€” that is the arm that measured 16.3-16.6 tok/s because the lane saturates. And the lane cannot be widened: **`IK2_LANE_THREADS` is NOT the CPU_FRAC lane's knob** (it sizes the `IK2_LANE` parity server, which is off here â€” a probe at `IK2_LANE_THREADS=8` still shows `CPU lane: 7 threads`); the real pool is `--threads - 1` = 7 workers on an 8-thread/4-core box, already the ceiling.
+WHY IT CANNOT PAY: at `CPU_FRAC=1.0` the lane serves nearly every miss, so under the corrected predicate the bias correctly goes to ~0 and tail-skip stops dropping Ã¢â‚¬â€ that is the arm that measured 16.3-16.6 tok/s because the lane saturates. And the lane cannot be widened: **`IK2_LANE_THREADS` is NOT the CPU_FRAC lane's knob** (it sizes the `IK2_LANE` parity server, which is off here Ã¢â‚¬â€ a probe at `IK2_LANE_THREADS=8` still shows `CPU lane: 7 threads`); the real pool is `--threads - 1` = 7 workers on an 8-thread/4-core box, already the ceiling.
 
 VERDICT: the fix is correct and shipped behind a default-off gate; the live arm (CPU_FRAC 0.5 + code defaults bias 0.15 / tail 4) stays because it is 8.8 pct faster with 0.05 worse NLL. The gate is for anyone who wants quality-first with a heavy CPU lane.
 
@@ -1142,7 +1142,7 @@ PROFILE (nsys `/opt/cuda-12.8/bin/nsys`, 99,673 tokens, `--gen 1`, chunk 4096, `
 
 Attention breakdown: PV GEMM 181.3 s (kernel `maxwell_sgemm_fp16_128x128_nn`, 171.74 s of it), QK GEMM 70.2 s (`maxwell_fp16_sgemm_fp16_128x128_tn`), `attn_probs_bias_f16_kernel` 38.36 s, `unpack_kv_fp8_to_f16_vec4` 13.86 s, bias GEMM 2.1, prep 1.1.
 
-THE ANOMALY: QK and PV do the SAME 269.1 TFLOP. QK runs at **3,833 GFLOPS (56 pct of peak)** with grid (4,8,3) = 96 blocks = 51 warps/SM; PV runs at **1,484 GFLOPS (21.7 pct)** with grid (1,4,3)-(1,8,3) = 12-24 blocks = 6-13 warps/SM. PV has N pinned at D = 128 (one N-tile), M = Tq = 112 tiled to 1-4 blocks, and K = nk serial and huge â€” a long-K/few-tile GEMM, which is the split-K case. Not bandwidth (score traffic 12 GB/s of 256). **Giving PV QK's geometry saves ~108 s = 20 pct of the run.** Experts already run at 4,735 GFLOPS (69 pct) and softmax at 110 GB/s (43 pct), so they have little headroom.
+THE ANOMALY: QK and PV do the SAME 269.1 TFLOP. QK runs at **3,833 GFLOPS (56 pct of peak)** with grid (4,8,3) = 96 blocks = 51 warps/SM; PV runs at **1,484 GFLOPS (21.7 pct)** with grid (1,4,3)-(1,8,3) = 12-24 blocks = 6-13 warps/SM. PV has N pinned at D = 128 (one N-tile), M = Tq = 112 tiled to 1-4 blocks, and K = nk serial and huge Ã¢â‚¬â€ a long-K/few-tile GEMM, which is the split-K case. Not bandwidth (score traffic 12 GB/s of 256). **Giving PV QK's geometry saves ~108 s = 20 pct of the run.** Experts already run at 4,735 GFLOPS (69 pct) and softmax at 110 GB/s (43 pct), so they have little headroom.
 
 ARITHMETIC CORRECTION: the model's work is ~1,334.9 TFLOP (attention QK+PV 2 x 269.1, bias 3.8, experts 609.5, dense 183.4) = **2.52 TFLOPS achieved = 36.9 pct of the 6.85 TFLOPS peak**. The earlier "563.6 TFLOP / 165 s at 50 pct" floor was wrong (it forgot the 48 layer VISITS vs 24 layers, i.e. the loop runs each token through 48 visits). True floor at 50 pct is **~390 s**; the 528 s run is at 74 pct of that, and the upside is ~1.35x overall, concentrated in PV.
 
@@ -1154,7 +1154,7 @@ SCORE BUDGET SWEEP (same prompt, back-to-back):
 | 640 | 496.07 | 200.9 | 140 | 245 | 265.0 GiB |
 | **768** | **466.50** | **213.7** | 168 | 182 | 283.3 GiB |
 
-Each 128 MiB buys 5.95 pct (0.0465 pct a MiB), identical at both steps â€” the lever has NOT flattened in this range. Decode check at 20,607 tokens, `--gen 128`: 63.07 -> 63.07 -> 63.23 ms/token, so 768 costs **+0.25 pct decode** at that depth (tier 307 -> 182 slots). Caveat: the decode check is at 20.6k; at >=40k the lost tier could bite and must be re-checked before 768 becomes permanent.
+Each 128 MiB buys 5.95 pct (0.0465 pct a MiB), identical at both steps Ã¢â‚¬â€ the lever has NOT flattened in this range. Decode check at 20,607 tokens, `--gen 128`: 63.07 -> 63.07 -> 63.23 ms/token, so 768 costs **+0.25 pct decode** at that depth (tier 307 -> 182 slots). Caveat: the decode check is at 20.6k; at >=40k the lost tier could bite and must be re-checked before 768 becomes permanent.
 
 VERDICT: `IK2_SC_MB=768` recommended (exact change: the env block, `"IK2_SC_MB": "768"`), and PV split-K is the remaining structural target (~108 s). Not enabled at capture time; config md5 unchanged. Downtime 48 min 41 s. Evidence at /tmp/ik2p-512.nsys-rep, /tmp/pref-{512,640,768}.log, /tmp/pref-dec-{512,640,768}.log.
 ### Split-K PV GEMM: -112 s off every 100K prefill (2026-11-27, lab, branch lab-a2 @ c10bcb7)
@@ -1169,3 +1169,155 @@ VERDICT: `IK2_SC_MB=768` recommended (exact change: the env block, `"IK2_SC_MB":
 - Enabled on the lab: `IK2_PVSK=4` added to the config env (backup .bak-pre-pvsk), config md5 `43b9530064da3ed6384024acd328053d` -> **`44ed858625eccbbca48ca61d3c38d053`** (15 env keys), server restarted, engine env verified.
 - Served verification through the API: 33,637-token prompt 97 s prefill (347 tok/s); **100,837-token prompt, 427.1 s wall, 102 tokens, answered `HARBOUR-CHECK-41` verbatim** => prefill ~418.6 s = **241 tok/s** (was 528 s / 189 before PVSK, 1,065 s / 93.6 at the sprint's start). Decode ~83 ms a token, unchanged.
 - Deviations: `ncu` cannot profile this Pascal card, so the split was sized from nsys grid/occupancy plus wall clock; `IK2_PVSK` covers the fp8-KV prefill path only; downtime 74 min 26 s for the build/test window plus ~1 min for the enable restart.
+### Expert GEMV Step A: decode experts specialised for NVFP4 (2026-11-28, lab, branch lab-a2 @ dbd8da2)
+
+Audit verdict that motivated it: the decode expert GEMVs move 1.04 GB/token in 27.8 ms = 37 GB/s (14 pct of HBM) and 2.3 pct of FLOP peak, against an issue floor of 3.7 ms and a DRAM floor of 5.2 ms Ã¢â‚¬â€ i.e. latency/occupancy-bound, not bandwidth-bound. Cause: REG 188 (168 on this build), 176 B (16 B here) of stack, no `__launch_bounds__`, 2 blocks/SM = 8 warps of 64, one instruction every 7.5 cycles per lane, each lane walking a ~1000-cycle serial 16-FMA chain per 16-weight sub-block.
+
+**Correction to the audit's target list.** The `_g` pair the audit named (`experts_gate_up_swiglu_g_kernel` / `experts_down_g_kernel`) does not run at T = 1: `pk_groups = g_group && g_group_exp && T > 1` (ik2_main.cu:4959) is false for a decode. nsys on the live decode shows `experts_gate_up_swiglu_kernel<4,2>` 3,996 launches / 948.3 ms and `experts_down_kernel<4,4>` 2,896 / 663.7 ms (+ `<4,2>` 1,100 / 77.7), and **zero** `_g` launches Ã¢â‚¬â€ 1,690 ms of expert kernels in a 63-token decode. Step A therefore specialised the `_mem` templates' T = 1 dispatch (`experts_gate_up_swiglu_t1`, `experts_down_t1`), leaving the templates and the prefill dispatch untouched.
+
+**Shipped** Ã¢â‚¬â€ commit `dbd8da2` (3 files, +158/-4; patch `/tmp/expa.patch`), gate `IK2_EXPA` default off:
+- `experts_gate_up_swiglu_nvfp4_kernel<2>` and `experts_down_nvfp4_kernel<4>`: `__launch_bounds__(128, 4)`, no shared staging of x/h, the next 16-value sub-block's scale + code words fetched while the current sub-block's two dots run (gate and up in flight together = four independent chains where the generic kernel had one serial chain).
+- Bit-exact by construction: the same `nvfp4_sub_dot(q0, q1, x0..x3)` calls in the same order, the same `wsum`, the same `acc += d * ...` per sub-block; only loads are rescheduled. A real bug in the first build (`expa_nv_words` reading `b+4`/`b+8` instead of `b+4+sub*8`/`b+8+sub*8`) was caught by the identity gate (NLL 5.954906, greedy bb5e72e3c8bdc499) and fixed.
+- NVFP4-only coverage, by GGUF tensor type: **12 of 24 gate/up tensors, 20 of 24 down tensors** = 50 pct of gate/up blocks, 83 pct of down blocks, **39 pct of the expert-kernel time removed**. The other 12 gate/up (IQ2_S x3, IQ3_XXS x5, IQ3_S x2, IQ2_XS x1, Q3_K x1) and the 4 IQ4_NL down tensors keep the generic path.
+
+**SASS (cuobjdump, sm_61)** Ã¢â‚¬â€ `experts_down_nvfp4_kernel<4>` REG **56**, STACK **0**, 8 blocks/SM = **32 warps of 64**; `experts_gate_up_swiglu_nvfp4_kernel<2>` REG **70**, STACK **0**, 7 blocks/SM = **28 warps**; generic `experts_down_kernel<4,4>` 168 REG / 16 B / 3 blocks / 12 warps; generic gate_up 127 REG / 16 B / 4 blocks / 16 warps. The down kernel's main loop is 180 instructions per iteration covering two sub-blocks (~90 a sub-block, 16 of them FP, 2 LDG).
+
+**Measured** (lab, GPU-exclusive, live env + PVSK 4 / AT2S / SCFP16 / SC_MB 512 / E4LUT=0 / ROOM 256 / POP_OUT live / CPU_FRAC 0.5):
+| arm | shallow `--gen 256` (6 rotated rounds) | 40k `--gen 128` (2 runs) |
+|---|---|---|
+| IK2_EXPA unset | 14.13 s = **18.05 tok/s** | 8.64 s = **68.03 ms/token** |
+| IK2_EXPA=1 | 11.96 s = **21.33 tok/s** | 7.60 s = **59.80 ms/token** |
+| delta | **-15.4 pct wall / +18.2 pct** | **-12.0 pct (-8.2 ms/token)** |
+Per-kernel: gate/up NVFP4 127 us vs generic 237 us (**1.87x**), down NVFP4 78.6 us vs 229 us (**2.9x**), expert kernels 1,690 -> ~1,030 ms (**-39 pct**). Cache identical in both shallow arms (810 hits / 2,802 misses), so no misses changed hands. 40k greedy stream identical both ways: `e3830cb138`.
+
+**Scaling note** Ã¢â‚¬â€ the decode GEMV work per token is context-independent (weights and FMA count do not grow with nk), so the 8.2 ms/token cut should carry to 100k: experts 27.8 -> ~19.6 ms and the 100k token ~68 -> ~60 ms. That is an extrapolation from the 40k arm, not a 100k run.
+
+**Gates** Ã¢â‚¬â€ `ik2_kernels_test` all passed with the gate unset and set; identity trio identical in BOTH gate states: greedy 40 @65 `de1aa7dbdeb2be5a`, `--score --chunk 1` @512 payload `1c874e32e7023ab4`, NLL `2.754963`. IMPORTANT: the canonical identity recipe requires `IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0` **and `IK2_PVSK` / `IK2_XGLOBAL` / `IK2_SCFP16` / `IK2_SC_MB` unset** Ã¢â‚¬â€ PVSK reshuffles prefill ulps and changes the stream (greedy 50e95e6de442ed5d otherwise). `IK2_POP_OUT` must be set, since that is what keeps the `_mem` token path live.
+
+**Deviations**: the audit named the wrong kernels (above); no new test case for the specialized kernels (the test binary has no NVFP4 expert-block builder Ã¢â‚¬â€ coverage is the bit-exact identity in both states plus the 40k greedy stream); generic down is 168 REG / 16 B on this build, not the audit's 188 / 176; the restart heredoc broke once and the port was down ~3 min extra (downtime 66 min 14 s total).
+
+**State**: tree clean at `dbd8da2` on `lab-a2`, no push; lab config untouched (md5 `44ed858625eccbbca48ca61d3c38d053`), server UP on 8095 with `IK2_EXPA` absent, GPU 7,897 / 208 MiB. Eleven commits now unpushed on the lab.
+### K-quant expert formats: NULL, closed (2026-11-28, lab, tree stayed at dbd8da2)
+
+Follow-on to Step A's NVFP4 specialisation: extend the `IK2_EXPA` T = 1 dispatch to the 12 remaining gate/up tensors (IQ3_XXS x5, IQ2_S x3, IQ3_S x2, IQ2_XS x1, Q3_K x1) and the 4 IQ4_NL down tensors, using the tree's own decoders (`sub32_dot`, `iq3xxs_sub_dot`) in two type-templated kernels with `__launch_bounds__(128,4)`, no staging, `#pragma unroll 2`, plus an `IK2_EXPA_FMT` bit mask to isolate one format at a time.
+
+**Measured marginal value** (shallow, prompt65 `--gen 256`, 4 rotated rounds): OFF 14.10 s = 18.08 tok/s; NVFP4 only 12.02 s = 21.22; +IQ4_NL down 11.955 = 21.33 (-0.54 pct); +IQ2_S/IQ3_XXS gate-up 11.865 = 21.49 (-0.75 pct); +IQ3_S/IQ2_XS/Q3_K 11.955 = 21.33 (**+0.76 pct, worse**).
+**Deep 40k `--gen 128`**: OFF 68.03 ms/token; NVFP4+IQ+XXS 59.49; all seven formats 59.80 => the IQ formats buy **0.31 ms/token (0.5 pct)** and the last three give 0.3 pct back.
+
+**Per-kernel (nsys, 63-token decode)**: gate/up IQ3_XXS 240 us (+2 pct vs generic), down IQ4_NL 269 us (**+18 pct slower**), gate/up IQ2_S 191 (-19), IQ3_S 269 (+15), Q3_K 341 (**+45 pct slower**), IQ2_XS 204 (-13). All six together: 1,944 launches / 477 ms where the generic rate would be 453 ms => **5 pct slower in total**.
+
+**Why**: the NVFP4 kernel's problem was a serial 16-FMA chain at 12 warps; these families' dots are already instruction-dense (grid/LUT index decoding per 32 values), so extra occupancy buys little Ã¢â‚¬â€ and the specialised shape LOSES the generic `_mem` trick of copying x into shared once per (expert, block) for 8 rows, re-reading x from global for every row instead. That is exactly the +18 pct (IQ4_NL down) and +45 pct (Q3_K).
+
+**Bit-exactness**: only NVFP4 (mask 1) and Q3_K (mask 65) reproduce the canonical identity (NLL 2.754963, payload `1c874e32e7023ab4`). IQ4_NL 2.754966, IQ3_XXS 2.756906, IQ3_S 2.754959, IQ2_XS 2.758136, IQ2_S 2.762057 Ã¢â‚¬â€ ulp drift because a compile-time-constant format lets the inlined decoder contract FMA differently than the generic runtime switch; at 48 visits a last-bit change reaches the score payload and one arm even moved the greedy stream (`ac00868e2e020ef7`). Per the rules that disqualifies those formats.
+
+**Verdict**: the extension is CLOSED. Five formats cannot be kept bit-exact at all, and the shape is at parity or worse for the rest; ceiling ~0.5 pct of token time. Reverted in full (mask, kernels, dispatch) Ã¢â‚¬â€ tree clean at `dbd8da2`, no commit, `IK2_EXPA` remains NVFP4-only and live. If ever revisited the only visible lever is amortising x across 2-4 rows (`row_dot_2` style) and/or keeping the per-block shared copy Ã¢â‚¬â€ both contradict this job's premise and are bounded at ~0.5 pct.
+
+**State**: server UP on 8095, `/v1/models` 200, engine pid 1374236, env `IK2_EXPA=1 IK2_AT2S=1 IK2_SCFP16=1 IK2_SC_MB=512 IK2_PVSK=4`, config md5 `576739a36931de41fad29437040cabf8` unchanged, GPU 7,897 MiB. Downtime 53 min 17 s.
+### LM head Q5_K GEMV: rows in flight (2026-11-28, lab, branch lab-a2 @ e763133, ENABLED)
+
+Follow-on to the expert-GEMV audit's second-ranked item. **Two audit premises were wrong**, both caught by measurement:
+1. The head (`output.weight`, `[2304, 201024]`) is **Q5_K**, not Q6_K Ã¢â‚¬â€ so the 6.82 ms call is `row_dot`'s Q5_K branch. A Q6_K kernel was built and gated first and never launched (nsys stayed at `mv_blocks<8,2>`); retargeted, then it ran.
+2. **All 32 lanes are already live** in that branch (lane l takes values l + 32*half + 64*j64 of each 256-value block, 8 values a lane). There was no 28 pct lane efficiency to recover. The defect was **latency**: 3 blocks/SM (24 warps of 64), REG 78 / STACK 16, 72 dependent load-decodes per row back to back.
+
+**Shipped** Ã¢â‚¬â€ commit `e763133` (3 files, +98; patch `/tmp/headq.patch`), gate `IK2_HEADQ` default off, enabled in the live lab config:
+- `mv_blocks_q5k_head_kernel<8, ROWS>`, `__launch_bounds__(256, 3)`, dispatched only for `N > 16384 && type == kQ5_K` (the head; the `<4,2>` projection calls untouched). It keeps `row_dot`'s lane mapping, expressions and per-block grouping verbatim Ã¢â‚¬â€ hence bit-exact Ã¢â‚¬â€ and puts **ROWS rows in flight per warp over one shared-memory x load**.
+- Variants: ROWS=4 REG 64 / STACK 0 / 4 blocks / **5.13 ms**; ROWS=8 REG 64 but **STACK 960 B (spills), 79.5 ms**; ROWS=2 REG **62** / STACK **0** / 4 blocks (32 warps) / **4.44 ms** Ã¢â‚¬â€ ROWS=2 wins.
+- A `__constant__ g_headq` read from host code was always 0 (first two "ON" measurements were OFF); it is a plain host flag now.
+
+**Measured**:
+| arm | head kernel (nsys, 64 launches) | shallow `--gen 256` (6 rounds) | 40k `--gen 128` |
+|---|---|---|---|
+| `IK2_HEADQ` unset | 6.8239 ms x 64 = 436.7 ms | 11.98 s = **21.28 tok/s** | **59.72 ms/token** (7.58 s) |
+| `=1` | 4.4383 ms x 64 = 284.0 ms | 11.37 s = **22.43 tok/s** | **57.32 ms/token** (7.28 s) |
+| delta | **-2.42 ms/token (-35 pct of the kernel)** | -5.1 pct wall | **-2.40 ms/token (-4.0 pct)** |
+Served confirmation: 42 tokens in 2.50 s wall, engine line `done: 42 tokens in 2 s (23.0 tok/s)` vs ~21.3 before the gate. 40k greedy stream identical both ways (`e3830cb138`).
+
+**Numeric gate Ã¢â‚¬â€ exact, not merely within tolerance**: `--score --chunk 1` @512 payload `1c874e32e7023ab4`, mean NLL `2.754963`, PPL `15.720465` in BOTH states (mean |dlp| = max |dlp| = 0, top-32 overlap 100 pct on all 511 positions), greedy 40 @65 `de1aa7dbdeb2be5a` both states. Each row's fp32 adds stay the same sequence in the same order Ã¢â‚¬â€ only the interleaving of rows changed. `ik2_kernels_test` all passed both states. The OFF state ran **three times**: all exact; the earlier one-off `2.756518` outlier did not reproduce (no cause found, flagged not hidden).
+
+**Scope note**: the head's remaining gap to the 1.2 ms DRAM floor needs the instruction-level unpack (PRMT/magic-float decode of the 6-bit scales and 5-bit values), which this shape deliberately does not attempt.
+
+**State**: tree clean at `e763133` on `lab-a2`, no push, twelve commits unpushed. Config md5 `c09852b2ee61ebc68b2ca4aaba5d74a5` (17 env keys, `IK2_HEADQ=1`), backup `.bak-pre-headq`; server UP on 8095, engine pid 1388174, env `IK2_EXPA=1 IK2_HEADQ=1 IK2_AT2S=1 IK2_SCFP16=1 IK2_SC_MB=512 IK2_PVSK=4`, GPU 7,897 / 208 MiB. Downtime 14 min 36 s. SASS verified by orchestrator: REG:62 STACK:0 SHARED:0.
+### Step B (IK2_EXPB): kernel-level -22 pct, wall -1.50 ms/token â€” band floor, NOT committed (2026-11-28, lab, tree stayed at e763133)
+
+Second half of the expert GEMV plan, on the post-Step-A baseline. Built, measured, gated, reverted (patch `/tmp/expb.patch`, 169 lines).
+
+**What was built** (`IK2_EXPB=1`, default off, composes with `IK2_EXPA` and is inert without it): `experts_gate_up_swiglu_nvfp4b_kernel<2>` / `experts_down_nvfp4b_kernel<4>` turn the warp's rows **inside out** â€” one 16-value input load and one scale decode serve every row in flight (2 rows gate/up, 4 down) instead of each row re-loading and re-converting them; prefetch registers dropped, the rows' chains are the pipeline; the dot is `nvfp4_sub_dot_fma` directly (16 FFMA + 3 adds instead of 16 mul + 15 add: same products, each sum fused into its term). `__launch_bounds__(128,4)` kept; REG 72/STACK 0 (down) and 80/0 (gate/up) vs Step A's 56/70 â€” 7 and 6 blocks/SM, i.e. LOWER occupancy than Step A, so the win is instructions and ILP, not warps.
+
+**ISA**: 180 -> 130/134 instructions per 16-value dot (**1.38x fewer**), short of the audit's 2.1x target because the PRMT/LOP3 scale-decode rewrite was **not attempted**: the 36 B block is 4-byte aligned only (no per-lane 128-bit window), and for F = 1152 the 18 blocks per row are fewer than 32 lanes, so a lane remap would break the balanced split.
+
+**Measured** (live env, both gates on):
+| | OFF | ON |
+|---|---|---|
+| gate/up NVFP4 (nsys) | 123.2 us x 1,298 | **100.6 us x 1,306** |
+| down NVFP4 (nsys) | 77.3 us x 1,799 | **54.3 us x 1,814** |
+| expert total | **9.64 ms/token** | **7.41 ms/token (-2.23)** |
+| shallow `--gen 256`, 6 rounds | 22.45 tok/s | **23.30 tok/s (-3.6 pct wall)** |
+| 40k `--gen 128`, 2 runs | 7.28 s = 57.32 ms/token | **7.09 s = 55.83 ms/token (-1.50 ms, -2.6 pct)** |
+So ~0.7 ms of the kernel saving is absorbed under copy/lane work â€” the wall sees 1.50 of 2.23 ms.
+
+**Numeric gate**: NLL 2.754963 -> **2.762384 (+0.0074**, limit +0.02), **0/511 next-token flips**, mean |dlp| 0.0866 / max 1.2847 (median 0.039), top-32 overlap 0.947 (min 0.75). 40k greedy stream **identical** (`e3830cb138`); the 40@65 greedy stream **changes** (`de1aa7dbdeb2be5a` -> `bf325bc098dc9cc5`) â€” a tiny logit shift crossing a short-prompt tie, reported not hidden. `ik2_kernels_test` all passed both states.
+
+**Decision**: at the floor of the 1.5-3 ms band, so reported for the owner's call rather than shipped. Cost/benefit: +3.6 pct shallow / -2.6 pct deep for +0.0074 NLL and one changed short-prompt greedy stream.
+
+### CORRECTION: the head record's ms/token column (2026-11-28)
+
+The full 40k arithmetic chain (`--gen 128`, 127 measured tokens), which is what any future comparison must use:
+| arm | generation | ms/token |
+|---|---|---|
+| Step A absent (EXPA off) | 8.64 s | **68.03** |
+| Step A (EXPA on) | 7.60 s | **59.80** |
+| + HEADQ off (i.e. same as above) | 7.58 s | **59.72** |
+| + HEADQ on | 7.28 s | **57.32** |
+| + EXPB on | 7.09 s | **55.83** |
+The head round's table originally printed 68.03 / 65.35 for its 7.58 / 7.28 s arms: a division slip that reused the EXPA-off reference. **The delta was right (-2.40 ms/token, -4.0 pct); only the labels were wrong** â€” corrected in place above, and the ledger/vault rows keep the original text with this correction appended. Lesson for the record: derive ms/token only from `seconds / tokens` of the same line, never from a cached baseline.
+
+**Also flagged**: the identity `2.756518` outlier (vs canonical `2.754963`) has now reproduced twice, both times on the FIRST canonical score run after a fresh `cmake --build` in the same shell; every subsequent run on the identical binary is exact. Cause unknown (suspect a first-run state: warm profile, cache or an uninitialised read that later runs overwrite). Any future gate should run the canonical score twice and take the second â€” or investigate before trusting a first-run failure.
+### Step B shipped and enabled: commit 91a1d41, IK2_EXPB=1 live (2026-11-28, lab, branch lab-a2)
+
+Owner decision: ship from the band floor. Applied `/tmp/expb.patch` on the clean `e763133` tree â€” 2 files, +127/âˆ’4, exactly the two b-kernels, `expb_on()`, the dispatch beside Step A's and the banner line. Build clean; `cuobjdump -res-usage`: `experts_down_nvfp4b_kernel<4>` REG 72 / STACK 0 / SHARED 0, `experts_gate_up_swiglu_nvfp4b_kernel<2>` REG 80 / STACK 0 / SHARED 0 (matches the pre-commit measurement).
+
+**Gates, with the canonical score run twice per state** (the fresh-build-outlier lesson):
+```
+score512 EXPB=0  sha=1c874e32e7023ab4  nll=2.754963  ppl=15.720465
+score512 EXPB=0  sha=1c874e32e7023ab4  nll=2.754963  ppl=15.720465
+score512 EXPB=1  sha=d8f328d1c4c04e9c  nll=2.762384  ppl=15.837554
+score512 EXPB=1  sha=d8f328d1c4c04e9c  nll=2.762384  ppl=15.837554
+tests unset/set  rc=0 all passed both
+greedy40 EXPB=0 -> de1aa7dbdeb2be5a ; EXPB=1 -> bf325bc098dc9cc5
+40k gen128  EXPB=0 7.28 s | EXPB=1 7.10 s | both e3830cb138
+```
+Both arms reproduced twice, identically. **No `2.756518` this round** â€” and a data point worth keeping: both earlier occurrences had the `cmake --build` and the first identity run inside the *same shell invocation*, whereas this round's build was a separate command and its first score run was exact. Consistent with a first-run-after-build state (warm profile / allocator / cache) rather than anything in the identity itself; not pinned, 20-minute cap respected.
+
+Commit `91a1d41` "ik2: the NVFP4 decode experts' rows turned inside out over one x decode (IK2_EXPB)" on `lab-a2`, tree clean, no push.
+
+**Enabled**: backup `maya-inkling-2-mini-lab.json.bak-pre-expb`; diff is the single key (`IK2_HEADQ` line gains a comma, `IK2_EXPB": "1"` added at line 37). Config md5 `c09852b2ee61ebc68b2ca4aaba5d74a5` -> **`f98551e47868d54661599b4345d088bf`**, 18 env keys. SIGTERM, ready in 26 s, downtime **12 min 23 s**. Verified by the orchestrator from the box: HEAD `91a1d41`, `git status` empty, md5 `f98551e4â€¦`, `IK2_EXPB=1` at line 37, `/v1/models` 200, engine pid 1398557 with `IK2_AT2S=1 IK2_CPU_FRAC=0.5 IK2_EXPA=1 IK2_EXPB=1 IK2_HEADQ=1 IK2_PVSK=4 IK2_ROOM_MB=256 IK2_SCFP16=1 IK2_SC_MB=512`, GPU 7,897 / 8,192 MiB at 0 pct, three expected processes (server.py 1398535, maya-vision 1398547, maya-ik2 1398557 with `--chunk 4096`).
+
+**Confirmation on the enabled config**: a served 33-token request reports `done: 33 tokens in 2 s (24.0 tok/s)` (same request class was 22.45 before the gate), and the 40k CLI arm with all three decode gates reads **7.10 s / 127 tokens = 55.91 ms/token**, stream `e3830cb138` â€” the 55.8-55.9 figure holds on the shipped binary.
+
+**Where the decode budget now stands at 40k** (`--gen 128`, 127 tokens, live env): 68.03 (no EXPA) -> 59.80 (EXPA) -> 57.32 (HEADQ) -> **55.91** (EXPB). Against the sprint-start 107.0 ms/token, decode is **-48 pct**; the audit's ranked list is now fully spent except the bit-exact hit/miss launch fusion (0.3-0.5 ms, half a day).
+### CORRECTION: Windows did not carry the two lab bugs (2026-11-28)
+
+The standing record said the Windows tree "carries both bugs fixed on the lab" (tail-skip fill-slot OOB, wrong-conversation prefix-cache restore). That is wrong. I verified on the Windows tree that `ad50e833` (fatal_exit), `072a07fb` (fill slot shares its pick's row) and `acaa1c1f` (prefix restored only inside held state) are all **ancestors of `10e772d9`** â€” the content had already been ported; the hashes differ only because of the 2026-11-27 identity rewrite, and `10e772d9`'s own subject ends with "both bug fixes". No action was needed and none was taken.
+
+Also found this round, on the Windows box: the live config `maya-inkling-2-mini.json` pointed at `Inkling-2-Mini-UD-Q4_K_XL.gguf`, **which is no longer on disk** (the directory holds only `Inkling-2-Mini-UD-Q3_K_XL.gguf` 13,631,778,016 B, `dspark-...Q3_K.gguf`, `mmproj-BF16.gguf`). The box therefore had no server that could start from its own config. Repointed to UD-Q3_K_XL with a one-line change (backup `.bak-model-q3`).
+
+Gate arithmetic for this box, recorded because it constrains every future Windows quality gate: `--score` at `--chunk 1` costs **9.2 s a position under the live env and ~19 s a position with CPU_FRAC=0** (each position re-fetches its expert working set, ~300 misses x 4.3 MB over PCIe), so the 512-token decode-true gate is 1.3-2.7 h a run here. Use a 32-position chunk-1 slice instead: ~10 min a run, still decode-true.
+### Windows port of the decode campaign (2026-11-28, branch ik2-tuned, fixer ses_de7b0f4b0ffe02ZoM7PxXYBY5R)
+
+- **Phase 1 correction (mine)**: the lab's three fixes were ALREADY on Windows as ancestors of `10e772d9` â€” fatal-exit `ad50e833`, fill-slot-shares-row `072a07fb`, prefix-restore-in-held-state `acaa1c1f` (`git merge-base --is-ancestor` verified). Hashes differ only from the 2026-11-27 identity rewrite. My earlier "Windows carries both bugs" was wrong; PLAN/ledger/vault corrected (`correction-windows-bugs`).
+- **Real find**: the live config pointed at `Inkling-2-Mini-UD-Q4_K_XL.gguf`, no longer on disk (dir holds UD-Q3_K_XL 13,631,778,016 B, dspark-Q3_K, mmproj-BF16, mtp.safetensors, maya-ik2/ tokenizer). No server could start from its own config. User decision: stay on **UD-Q3_K_XL permanently**. Config repointed, one line, md5 `6e571ddaâ€¦` -> `dddcd37915d70c1681d936e2aa5a293d`, backup `.bak-model-q3`. Same GGUF as the lab, so Windows numbers are now directly comparable.
+- **Gate harness established on Windows** (none existed): `labport/gate65.txt` -> greedy 40 = `b128a66c1cf963cdce79b91ffa591899b554217307b584542b65345b4a67e8e8`; `labport/gate32.txt` -> `--score --chunk 1` payload `29a6608ec3e4dd47745ab4cda50dbf6e27c9255005184c64a83e4e18512f5b05`, NLL 4.761659, 31 positions, 6 s, reproducible. Correction: the full 512-token chunk-1 score IS affordable here (30 s, NLL 2.874105 / PPL 17.709560); the earlier 1.3-2.7 h claim was leftover-process state.
+- **Phase 2 ports** (one commit each, none enabled by the fixer):
+
+| kernel | commit | gate | shallow `--gen 256` (6 rotated) | deep 54.3k |
+|---|---|---|---|---|
+| A2S | none â€” already `f57fd48b`, identical to lab `8619373` (209 lines, 0 differing) | n/a | OFF 28.77 vs ON 28.64 tok/s (-0.5 pct) | flat (40.82 vs 40.98 ms/token) |
+| EXPA | `7bce88db` | EXACT both states | **29.04 -> 30.78 (+6.0 pct)** | **41.49 -> 40.65 ms/token (-2.0 pct)** |
+| HEADQ | `3ec66c9a` | EXACT both states | flat 8.79 s | 40.98 -> 40.82 (-0.4 pct) |
+| EXPB | `c90ead2a` | numeric: NLL 4.761659 -> 4.750290, 0/31 flips, greedy `b128a66câ€¦` -> `dc88ccb4â€¦` | 30.5 -> 30.75 (+0.8 pct) | 40.32 -> 40.32 (flat) |
+- Dispatch confirmed by nsys for all three (specialised kernels fire: the expert mix is identical to the lab â€” 12 NVFP4 gate/up, 20 NVFP4 down â€” and the head is also Q5_K [2304, 201024]), but Ampere has far less to give than Pascal: only EXPA pays.
+- **Phase 3 (prefill)**: `g_flash` is ON for sm_86 (`cls < 80` only disables below Ampere); nsys over a 20.6k-id prefill shows `attn_flash_f16_kernel<4,false,unsigned char>` 1,968 launches / 9.9 pct of the run plus `attn_flash_combine_kernel`, and NO `attn_probs_bias_f16` or `maxwell_*` QK/PV GEMMs. So **A0 (`IK2_SCFP16`) and PV split-K (`IK2_PVSK`) are moot on Windows; phase 2 ends the port.**
+- **Enabled: EXPA only** (bit-exact, the one clear win). Config md5 `dddcd379â€¦` -> `c4a61e65c6e4170ef62ae32b5d388725` (13 env keys), backup `.bak-pre-expa`, restart detached (server pid 1952, engine pid 12332), `/v1/models` 200, ready `context 131072 tokens, images on`, GPU 7,530/8,192 MiB, served 16 tokens in 1 s (33.0 tok/s; the pre-EXPA sample in the same slot was 27.7). `--serve` prints no kernel banner, so enablement is evidenced by the config plus the served rate.
+- **HEADQ and EXPB deliberately left OFF here**: HEADQ is flat, EXPB buys +0.8 pct shallow / nothing deep for a numeric change â€” not worth relabelling this box's answers.
+- Windows tree `ik2-tuned` @ `c90ead2a` (+ this record), commits unpushed; labport/ scratch dir untracked (`deep20600.txt` is an id list that the SERVER tokenizes as text => 54,274-token prompts, not 20.6k).
+
