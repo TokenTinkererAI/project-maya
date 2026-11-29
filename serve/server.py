@@ -5309,6 +5309,18 @@ class Service:
                     rate = last["generated"] / (last["decode_ms"] / 1000) if n and last.get("generated") and \
                         last.get("decode_ms") else (n - 1) / (now - ft) if ft and n > 1 and now > ft else 0.0
                     hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
+                    # One line per completion (streaming or not: both read this generator), so a prefix cache miss is
+                    # visible on the spot instead of inferred from a lower rate: the prompt's tokens and how many of
+                    # them the conversation cache already held (usage.prompt_tokens_details.cached_tokens), the wait
+                    # for the first token - where a re-prefill and the start's cold kernels land - and then the decode.
+                    cached = int(last.get("reused") or 0)
+                    if n and my_first:
+                        print(f"[maya] prompt {len(ids)} tokens, {cached} from cache; first token "
+                              f"{my_first - my_started:.3f} s; {n} tokens in {now - my_first:.1f} s "
+                              f"({rate:.1f} tok/s)", flush=True)
+                    else:
+                        print(f"[maya] prompt {len(ids)} tokens, {cached} from cache; no answer ({finish})",
+                              flush=True)
                     print(f"[maya] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                           f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
                     if os.environ.get("MAYA_DEBUG") and raw_ids:
@@ -7734,6 +7746,55 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
+WARMUP_S = 60.0        # the warm-up's own hard limit (it never holds the engine longer than this)
+WARMUP_TOKENS = 8      # what it generates: only the cold kernels matter, not the text
+
+
+def warm_up(svc, limit: float = WARMUP_S, tokens: int = WARMUP_TOKENS, place: bool = False) -> None:
+    """One tiny greedy generation through the engine's ordinary GEN path once it is ready, its answer thrown away.
+
+    Why: the first generation after a start captures the CUDA graphs and loads the kernels this PC's card runs - 0.8 to
+    1.0 s here, paid by whoever asks first, inside "generated / wall" and so invisible as such.  A real owner request
+    landing there read 24-25 tok/s where a warm one reads 32-34.  This pays it before any request can, and the prefix
+    cache is deliberately NOT warmed: prefixes are each client's own, and warming one would evict a real snapshot.
+
+    It takes one place in the FIFO (so requests wait for it rather than read lines beside it) and gives it back in any
+    case - the engine's output, an exception and the limit all end here.  It runs on its own thread: whatever happens,
+    readiness does not wait for it."""
+    t0 = time.monotonic()
+    try:
+        ids = svc.render_ids([{"role": "user", "content": "warm up"}], None, {"enable_thinking": False})
+    except Exception:  # noqa: BLE001 - any template this one cannot render: its plain text does as well
+        ids = svc.tok.encode("warm up", parse_special=True)
+    cancel, got, first = threading.Event(), 0, None
+    try:
+        if not place and not svc.fifo.acquire(timeout=limit):
+            print(f"[maya] warm-up: skipped - the engine was busy for {time.monotonic() - t0:.0f} s",
+                  flush=True)
+            return
+        try:
+            for t in svc.engine.generate(ids, tokens, {"temperature": 0.0}, cancel):
+                if time.monotonic() - t0 > limit:
+                    cancel.set()          # (the engine's STOP and its drain follow; this thread is a daemon)
+                    break
+                if t is not None:
+                    got += 1
+                    if first is None:
+                        first = time.monotonic()
+        finally:
+            svc.fifo.release()
+    except Exception as e:  # noqa: BLE001 - a warm-up that fails is only a slower first request, never a stop
+        print(f"[maya] warm-up: skipped ({e})", flush=True)
+        return
+    dt = time.monotonic() - t0
+    if got:
+        print(f"[maya] warm-up: {dt:.1f} s (cold kernels captured), {got} tokens"
+              + (f", first after {first - t0:.2f} s" if first else ""), flush=True)
+    else:
+        print(f"[maya] warm-up: nothing generated in {dt:.1f} s - the first request pays the cold kernels",
+              flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
@@ -8054,6 +8115,22 @@ def main() -> int:
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
+    # The start's cold kernels (CUDA graph capture, kernel load) are paid once, here, by a tiny generation through the
+    # ordinary GEN path - never by the owner's first request, which read 24-25 tok/s where a warm one reads 32-34.  It
+    # takes the FIFO's place BEFORE the page can ask for anything, runs on its own thread, and reports when done; the
+    # listen socket is up already, so readiness never waits for it.  MAYA_WARMUP=0 / "warm_up": false: off.
+    if cfg.get("warm_up") is not False and os.environ.get("MAYA_WARMUP", "1").strip().lower() not in \
+            ("0", "off", "no", "false"):
+        try:
+            svc.fifo.acquire()          # (the warm-up is first in line: nothing has asked yet)
+        except Exception:  # noqa: BLE001 - no place: the first request then pays what this would have
+            pass
+        else:
+            try:
+                threading.Thread(target=warm_up, args=(svc,), kwargs={"place": True}, daemon=True,
+                                 name="maya-warmup").start()
+            except Exception:  # noqa: BLE001 - give the place back rather than hold the engine for a thread never run
+                svc.fifo.release()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
