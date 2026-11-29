@@ -4808,7 +4808,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        if (g_mv && S <= 64) {
+        // (#1262: with the offload tier active this branch evicts ExpertCache slots the fetch path is holding, and a
+        //  turn that adds at most 8 tokens then read an expert the prompt pass had moved - a crash on Windows, wrong
+        //  tokens on Linux.  Resident runs (no tier) keep the branch exactly as it was; the upstream fix, b7b0675b.)
+        if (g_mv && S <= 64 && !g_off) {
             const double te0 = now();
             // the token path: each slot (token t's pick i) its expert's blob straight from the cache
             // The slots already in VRAM first, then the ones copied in now: the first group's experts run while the
