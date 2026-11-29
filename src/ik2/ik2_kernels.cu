@@ -4263,9 +4263,13 @@ __global__ void experts_gate_up_swiglu_kernel(const uint8_t* const* blob, const 
     }
 }
 
+// (IK2_DOWNREG: the generic down kernel's rows as a device function, so two kernels can share them: the one the engine
+//  has always launched and, beside it, the same rows under __launch_bounds__(threads, 4).  ptxas fits that one in 115
+//  registers (from 168), so four blocks hold an SM where 168 put three.  Same expressions, same order: the pass only
+//  changes how many blocks run.)
 template <int WARPS, int ROWS>
-__global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, size_t off_down, const uint16_t* h,
-                                    int C, int F, size_t rb_down, float* y) {
+__device__ __forceinline__ void experts_down_rows(const uint8_t* const* blob, int ty_down, size_t off_down,
+                                                  const uint16_t* h, int C, int F, size_t rb_down, float* y) {
     extern __shared__ float xs[];
     const int s = blockIdx.y;
     load_xs_f16(h + (size_t) s * F, F, xs);
@@ -4289,6 +4293,20 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, siz
             j += 1;
         }
     }
+}
+
+template <int WARPS, int ROWS>
+__global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, size_t off_down, const uint16_t* h,
+                                    int C, int F, size_t rb_down, float* y) {
+    experts_down_rows<WARPS, ROWS>(blob, ty_down, off_down, h, C, F, rb_down, y);
+}
+
+// (IK2_DOWNREG=1: the same rows, four blocks to an SM instead of three - 115 registers, no stack added)
+template <int WARPS, int ROWS>
+__global__ void __launch_bounds__(WARPS * 32, 4)
+experts_down_kernel_lb4(const uint8_t* const* blob, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
+                        size_t rb_down, float* y) {
+    experts_down_rows<WARPS, ROWS>(blob, ty_down, off_down, h, C, F, rb_down, y);
 }
 
 
@@ -5192,6 +5210,154 @@ attn_split_at2_kernel(const float* __restrict__ q, const float* __restrict__ r, 
     const int tid = threadIdx.x;
 #pragma unroll
     for (int h = 0; h < R; ++h) {
+        const float M = fmaxf(fmaxf(sm_m[h], sm_m[kSpHeadMax + h]),
+                              fmaxf(sm_m[2 * kSpHeadMax + h], sm_m[3 * kSpHeadMax + h]));
+        float sum = 0.0f, acc = 0.0f;
+        if (M > -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float mw = sm_m[w * kSpHeadMax + h];
+                if (mw == -INFINITY) continue;
+                const float f = expf(mw - M);
+                sum += sm_s[w * kSpHeadMax + h] * f;
+                acc += sm_o[(h * 4 + w) * 128 + tid] * f;
+            }
+        }
+        float* pp = part + (((size_t) qi * H + g * R + h) * P + p) * 130;
+        if (tid == 0) pp[0] = M, pp[1] = sum;
+        pp[2 + tid] = acc;
+    }
+}
+
+// (IK2_AT4=1: the FULL layers' decode attention, a lane a key.  Phase A: the lane's own key, all 128 dims, no
+//  cross-lane reduce in the key loop; Phase B: one max and one sum a head per 32 keys; Phase C: the PV back on
+//  lane-owns-dims with the group's alpha/beta merged into the running state once.  The partials are attn_split_kernel's
+//  own ([p][head][130] = max, sum, o[128]), so attn_combine_kernel is untouched.  The online softmax's grouping moves,
+//  so this is not bit-exact to attn_split_at2_kernel; the stored fp8/f16 values and the fp32 sums are the same.)
+static bool at4_on() {
+    const char* e = std::getenv("IK2_AT4");
+    return e && std::atoi(e) != 0;
+}
+
+template <class KVT, int R>
+__global__ void __launch_bounds__(128, 4)
+attn_split_at4_kernel(const float* __restrict__ q, const float* __restrict__ r, const KVT* __restrict__ kc,
+                      const KVT* __restrict__ vc, int kv_cap, int H, int Hkv, int k0, int nk, int qpos0,
+                      float qk_scale, const float* __restrict__ proj, int d_rel, int extent, int window,
+                      float* __restrict__ part, const int* pos_d) {
+    if (pos_d) {   // (tokens of a replayed graph: the first's position read here, the keys they may see from it)
+        qpos0 = *pos_d;
+        k0 = window < (1 << 30) ? max(0, qpos0 - window + 1) : 0;
+        nk = qpos0 + (int) gridDim.z - k0;
+    }
+    __shared__ float sm_q[R * 128];                 // the block's R heads: q's 128 dims, once
+    __shared__ float sm_rr[R * 32];                 // ... and their bias r (d_rel <= 32)
+    __shared__ float sm_m[4 * kSpHeadMax], sm_s[4 * kSpHeadMax];
+    __shared__ __align__(16) float sm_o[kSpHeadMax * 4 * 128];
+    const int g = blockIdx.x, p = blockIdx.y, P = gridDim.y, qi = blockIdx.z;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qpos = qpos0 + qi, KD = Hkv * 128;
+    const int len = (nk + P - 1) / P, j0 = p * len, j1 = min(nk, j0 + len);
+    for (int i = threadIdx.x; i < R * 128; i += blockDim.x)
+        sm_q[i] = q[((size_t) qi * H + g * R + (i >> 7)) * 128 + (i & 127)];
+    for (int i = threadIdx.x; i < R * 32; i += blockDim.x) {
+        const int h = i >> 5, kk = i & 31;
+        sm_rr[i] = (kk < d_rel) ? r[((size_t) qi * H + g * R + h) * d_rel + kk] : 0.0f;
+    }
+    __syncthreads();
+    float o_w[R][4], m_w[R], s_w[R];
+#pragma unroll
+    for (int h = 0; h < R; ++h) {
+        o_w[h][0] = o_w[h][1] = o_w[h][2] = o_w[h][3] = 0.0f;
+        m_w[h] = -INFINITY, s_w[h] = 0.0f;
+    }
+    // 32 consecutive keys a warp (a lane a key), striding 128
+    for (int jb = j0 + warp * 32; jb < j1; jb += 128) {
+        const int j = jb + lane;
+        const bool ok = j < j1;
+        const int pos = k0 + (ok ? j : 0), dist = qpos - pos;
+        const bool vis = ok && dist >= 0 && dist < window;
+        const size_t off = (size_t) (kv_cap > 0 ? pos % kv_cap : pos) * KD + (size_t) g * 128;
+        float acc[R];
+#pragma unroll
+        for (int h = 0; h < R; ++h) acc[h] = 0.0f;
+        if (vis) {   // Phase A: the lane's key, whole row, q from shared - no shuffle here
+            for (int c = 0; c < 32; ++c) {
+                const float4 k4 = v_load4(kc + off, c);
+                const int d4 = c * 4;
+#pragma unroll
+                for (int h = 0; h < R; ++h) {
+                    const float* qh = sm_q + h * 128 + d4;
+                    acc[h] = fmaf(k4.x, qh[0], fmaf(k4.y, qh[1], fmaf(k4.z, qh[2], fmaf(k4.w, qh[3], acc[h]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < R; ++h) {   // the relative bias as attn_split_at2 does it, a lane-local dot
+            float l = acc[h] * qk_scale;
+            if (vis && dist < extent) {
+                float b = 0.0f;
+                const float* pr = proj + (size_t) dist * d_rel;
+                for (int e = 0; e < d_rel; ++e) b = fmaf(sm_rr[h * 32 + e], __ldg(pr + e), b);
+                l += b;
+            }
+            acc[h] = vis ? l : -INFINITY;
+        }
+        float mg[R], pv[R], sg[R], bsc[R];
+#pragma unroll
+        for (int h = 0; h < R; ++h) {   // Phase B: one max a head, for the 32 keys
+            float m = acc[h];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            mg[h] = m;
+        }
+#pragma unroll
+        for (int h = 0; h < R; ++h) {   // ... the p's, and one sum a head
+            pv[h] = (acc[h] == -INFINITY) ? 0.0f : expf(acc[h] - mg[h]);
+            float t = pv[h];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+            sg[h] = t;
+        }
+#pragma unroll
+        for (int h = 0; h < R; ++h) {   // the group merged into the warp's running state, once
+            bsc[h] = 0.0f;
+            if (mg[h] == -INFINITY) continue;
+            const float mn = fmaxf(m_w[h], mg[h]);
+            const float alpha = (m_w[h] == -INFINITY) ? 0.0f : expf(m_w[h] - mn);
+            bsc[h] = expf(mg[h] - mn);
+            s_w[h] = s_w[h] * alpha + sg[h] * bsc[h];
+            m_w[h] = mn;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o_w[h][i] *= alpha;
+        }
+        for (int t = 0; t < 32; ++t) {   // Phase C: lane owns dims, the keys' p broadcast
+            const int jt = jb + t;
+            if (jt >= j1) break;
+            const int post = k0 + jt, dt = qpos - post;
+            if (dt < 0 || dt >= window) continue;
+            const size_t offt = (size_t) (kv_cap > 0 ? post % kv_cap : post) * KD + (size_t) g * 128;
+            const float4 v4 = v_load4(vc + offt, lane);
+#pragma unroll
+            for (int h = 0; h < R; ++h) {
+                const float wgt = __shfl_sync(0xffffffffu, pv[h], t) * bsc[h];
+                o_w[h][0] = fmaf(wgt, v4.x, o_w[h][0]);
+                o_w[h][1] = fmaf(wgt, v4.y, o_w[h][1]);
+                o_w[h][2] = fmaf(wgt, v4.z, o_w[h][2]);
+                o_w[h][3] = fmaf(wgt, v4.w, o_w[h][3]);
+            }
+        }
+    }
+    const int tid = threadIdx.x;
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < R; ++h) sm_m[warp * kSpHeadMax + h] = m_w[h], sm_s[warp * kSpHeadMax + h] = s_w[h];
+#pragma unroll
+    for (int h = 0; h < R; ++h)
+        *(float4*) (&sm_o[(h * 4 + warp) * 128 + lane * 4]) = make_float4(o_w[h][0], o_w[h][1], o_w[h][2], o_w[h][3]);
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < R; ++h) {   // attn_split_at2_kernel's merge and partials, unchanged
         const float M = fmaxf(fmaxf(sm_m[h], sm_m[kSpHeadMax + h]),
                               fmaxf(sm_m[2 * kSpHeadMax + h], sm_m[3 * kSpHeadMax + h]));
         float sum = 0.0f, acc = 0.0f;
@@ -7664,12 +7830,24 @@ void launch_experts_gate_up(const uint8_t* const* blob, const int* tok, int S, i
     experts_gate_up_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(
         blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), gu);
 }
+// (IK2_DOWNREG: the four-block instance.  Off: the kernel the engine has always launched, unchanged.)
+static bool downreg_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("IK2_DOWNREG");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
 template <int WARPS, int ROWS>
 void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C,
                          int F, float* y, cudaStream_t s) {
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) S);
-    experts_down_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
-        blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
+    if (downreg_on())
+        experts_down_kernel_lb4<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
+            blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
+    else
+        experts_down_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
+            blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
 }
 
 // (IK2_TUNE: the flag the dots read - a __constant__ set once from the host; the dots' read of it is a uniform,
@@ -8302,6 +8480,28 @@ static void attn_split_launch(const float* q, const float* r, const KV* kc, cons
                               int window, float* part, const int* pos_d, int P, int nq, cudaStream_t s, int kv4 = 0,
                               int row4 = 0, int kv4k = 0) {
     const int R = H / Hkv;
+    if (!kv4 && !kv4k && at4_on() && (H % Hkv) == 0 && R >= 1 && R <= kSpHeadMax && d_rel <= kSpDRelMax &&
+        window >= (1 << 30) && nk >= 1024) {   // (IK2_AT4: the full layers only - a sliding visit passes its window)
+        const dim3 gq((unsigned) Hkv, (unsigned) P, (unsigned) nq);
+        switch (R) {
+            case 1:
+                attn_split_at4_kernel<KV, 1><<<gq, 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale,
+                                                                proj, d_rel, extent, window, part, pos_d);
+                return;
+            case 2:
+                attn_split_at4_kernel<KV, 2><<<gq, 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale,
+                                                                proj, d_rel, extent, window, part, pos_d);
+                return;
+            case 3:
+                attn_split_at4_kernel<KV, 3><<<gq, 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale,
+                                                                proj, d_rel, extent, window, part, pos_d);
+                return;
+            default:
+                attn_split_at4_kernel<KV, 4><<<gq, 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale,
+                                                                proj, d_rel, extent, window, part, pos_d);
+                return;
+        }
+    }
     if (!kv4 && !kv4k && at2s_on() && (H % Hkv) == 0 && R >= 1 && R <= kSpHeadMax && d_rel <= kSpDRelMax) {
         const dim3 gr((unsigned) Hkv, (unsigned) P, (unsigned) nq);
         switch (R) {

@@ -27,6 +27,7 @@
 #include "ik2_lane.hpp"
 #include "ik2_watch.h"
 #include "ik2_off.cuh"
+#include "ik2_tier.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #ifdef STRATA_USE_HIP
@@ -317,6 +318,9 @@ double g_t_cpu = 0.5e-3, g_t_up = 0.36e-3;   // seconds an expert: the pool's (m
 bool g_sync_kill = false;    // IK2_SYNC_KILL: a visit's routing D2H waited on from the host, not by the stream
 bool g_stale = false;        // IK2_STALE: eviction first takes an expert whose layer is behind the visit running
 bool g_vweight = false;      // IK2_VWEIGHT: the tier's pool shares by the visits a layer gets a token
+// (IK2_PROMOTE: a link miss in the token path may take a tier slot - one nothing is using and with no copy of its own
+//  in flight - instead of only the offload ring, so a fetched expert is a hit the next token.  Off: (c)'s behaviour.)
+bool g_promote = false;
 bool g_cpu_meas = false;     // IK2_CPU_MEAS: the CALIB lane costs pick the visit's CPU share (the mm3 argmin)
 bool g_fuse = false;         // IK2_FUSE: the host token path's combine + short conv as the resident path's one launch
 // (IK2_CACHE_BIAS=F, default 0.15, 0: off - the router's score of an expert the VRAM tier holds gets F, before the
@@ -1030,8 +1034,11 @@ struct ExpertCache {
         }
     }
 
+    // order (IK2_TIER_ORDER=layers, given): the experts' keys in the order the pools take them (ik2_tier.hpp's
+    // layer_order) instead of by picks a byte
     void init(const std::vector<Layer>& L, int dev, int n_layers_in, int E_in, size_t budget,
-              const std::vector<double>* value = nullptr, int floor_slots = 8) {
+              const std::vector<double>* value = nullptr, int floor_slots = 8,
+              const std::vector<int>* order = nullptr) {
         n_layers = n_layers_in;
         E = E_in;
         layer_pool.assign(n_layers, -1);
@@ -1128,7 +1135,17 @@ struct ExpertCache {
             pools[p].n_slots = std::clamp((int) std::floor(pools[p].n_w * lo), pmin[p], pmax[p]);
             used += (size_t) pools[p].n_slots * pools[p].slot_bytes;
         }
-        if (value && value->size() == (size_t) n_layers * E) {
+        if (value && value->size() == (size_t) n_layers * E && order && order->size() == (size_t) n_layers * E) {
+            // (IK2_TIER_ORDER=layers: the pools sized in the whole-layer order - each pool at its minimum, then every
+            //  expert in the order takes a slot of its pool while the budget holds one, so a whole layer's set is not
+            //  starved by the flat picks ordering)
+            std::vector<size_t> psb(pools.size());
+            std::vector<int> ns;
+            for (size_t p = 0; p < pools.size(); ++p) psb[p] = pools[p].slot_bytes;
+            const size_t left = ik2::tier::size_pools(*order, layer_pool, E, psb, pmin, pmax, budget, ns);
+            for (size_t p = 0; p < pools.size(); ++p) pools[p].n_slots = ns[p];
+            used = budget - left;
+        } else if (value && value->size() == (size_t) n_layers * E) {
             // (the offload path's tier: the pools sized by what their experts are worth a byte - a profile's picks
             //  over the slot's bytes, the most first - each pool at least its minimum, the prompt path's)
             std::vector<std::pair<double, int>> ord;   // (picks a byte, pool)
@@ -1229,6 +1246,48 @@ struct ExpertCache {
         uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
         if (copy) copy_in(Ly, e, dst, st);
         return dst;
+    }
+    // (IK2_PROMOTE: the slot the token path may take for a link miss - chosen the way alloc_slot chooses one, so a
+    //  promoted expert is evicted when the cache would have evicted it and not before: the free list first, else the
+    //  two-tier lists in alloc_slot's order (prob while it is over its cap or main is empty, then main, then the
+    //  other), and from a list's front - its oldest - the first slot that passes the safety test: nothing asked for
+    //  it this tick (used < t), its own blocks have landed (sseq past the lazy ring's last finished batch), and it is
+    //  not lent out.  #1262's condition: no copy in flight.  -1: no such slot, and the miss stays in the ring.)
+    int promote_slot(int l, int e, uint64_t t) {
+        const int p = layer_pool[l];
+        Pool& P = pools[(size_t) p];
+        int best = -1;
+        if (P.free_head >= 0) {
+            best = P.free_head;
+            P.free_head = P.next[best];
+            P.next[best] = P.prev[best] = -1;
+        } else {
+            auto first_safe = [&](int q) {
+                for (int s = q == 1 ? P.prob_head : P.main_head; s >= 0; s = P.next[s])
+                    if (P.used[s] < t && P.sseq[s] <= g_seq_done) return s;
+                return -1;
+            };
+            const bool prob_first = P.prob_sz > P.prob_cap || P.main_sz == 0;
+            best = prob_first ? first_safe(1) : first_safe(2);
+            if (best < 0) best = prob_first ? first_safe(2) : first_safe(1);
+        }
+        if (best < 0) return -1;
+        const int idx = l * E + e;
+        if (P.owner[best] >= 0) {
+            loc[P.owner[best]] = -1;
+            ghost_at[P.owner[best]] = P.ghost_seq;
+        }
+        ++P.ghost_seq;
+        const bool is_ghost = ghost_at[idx] != 0 && (P.ghost_seq - ghost_at[idx]) <= (uint64_t) P.n_slots;
+        unlink(P, best);
+        P.owner[best] = idx;
+        P.used[best] = t;
+        P.sseq[best] = 0;
+        P.freq[best] = is_ghost ? 1 : 0;
+        push_back(P, is_ghost ? 2 : 1, best);
+        loc[idx] = best;
+        last_handle = (p << 20) | best;
+        return best;
     }
     // (IK2_STALE: a slot whose expert's layer has had its last visit of this token sweep - it cannot be asked for again
     //  before the next token, so it leaves first; least recently used of those.  -1: none such)
@@ -2304,6 +2363,9 @@ void PfStg::release() {
 }
 
 bool g_lane = false;   // IK2_LANE: the offload path's lane-parity mode (set at load)
+// IK2_TIER_ORDER=layers: each expert key's place in the whole-layer order the VRAM tier was filled in (empty: picks
+// a byte, v1.1.82's order) - the warm and the KV lending take it too (ik2_tier.hpp)
+std::vector<int> g_tier_rank;
 
 // A layer-major prefill pass of many tokens uses nearly every expert of a layer, so the ones not in VRAM can be
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
@@ -3338,9 +3400,12 @@ void lend_grow(Model& M, int end, int max_new = 0, size_t min_room = (size_t) 1 
         const double age = (double) (g_tok - g_decay_t[(size_t) key]);
         return g_decay_u[(size_t) key] * std::exp(-age / g_decay_h);
     };
-    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
-        return score(a) / M.L[a / c.E].slot_bytes > score(b) / M.L[b / c.E].slot_bytes;
-    });
+    if (g_tier_rank.size() == (size_t) c.n_layer * c.E)   // (IK2_TIER_ORDER=layers: the next in the tier's order first)
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+    else
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+            return score(a) / M.L[a / c.E].slot_bytes > score(b) / M.L[b / c.E].slot_bytes;
+        });
     const double t0 = now();
     int n = 0;
     for (int key : cand) {
@@ -4808,7 +4873,16 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        if (g_mv && S <= 64) {
+        // (#1262: with the offload tier active the token path may not take ExpertCache slots - EC.get evicts the ones
+        //  the fetch path is holding, and a turn that adds at most 8 tokens then read an expert the prompt pass had
+        //  moved: a crash on Windows, wrong tokens on Linux.  It keeps its slots instead (off_tok below): the tier's
+        //  are read where they stand and the link's misses are staged in the offload ring, and the CPU lane's share is
+        //  the token path's own (IK2_CPU_FRAC) - the fix's point without the lane going idle.  A visit wider than the
+        //  ring with no lane: the offload path, as since de595c3f.)
+        const bool off_tok = g_off && !EC.pools.empty() && g_offs.pool[l] >= 0;
+        const int off_pi = off_tok ? g_offs.pool[l] : 0;
+        const int off_ring = off_tok ? g_offs.stage[(size_t) off_pi].n : 0;
+        if (g_mv && S <= 64 && (!g_off || S <= off_ring || (cpu_lane && g_cpu_frac > 0))) {
             const double te0 = now();
             // the token path: each slot (token t's pick i) its expert's blob straight from the cache
             // The slots already in VRAM first, then the ones copied in now: the first group's experts run while the
@@ -4870,6 +4944,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     else if (over < 1.05) g_cpu_share = std::min(g_cpu_frac, g_cpu_share + 0.02);
                 }
             }
+            if (off_tok && n_miss - n_cpu > off_ring && cpu_lane && g_cpu_frac > 0)
+                n_cpu = n_miss - off_ring;   // (the ring's slots: the lane takes the rest, its share or not)
             auto cpu_first = [&](int e) {
                 for (int i = 0; i < n_cpu; ++i)
                     if (miss_e[i] == e) return true;
@@ -4880,16 +4956,40 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             //  the lend area's) are what the host cannot avoid, and are counted after this point.)
             const double dr_s1 = g_droute ? now() : 0.0;
             if (g_droute) g_dr_split += dr_s1 - dr_h0;
+            int off_slot[64] = {};
+            int n_promoted = 0;
+            auto* off_st = off_tok ? &g_offs.stage[(size_t) off_pi] : nullptr;
+            auto* off_rf = off_tok ? &g_offs.ring_free[(size_t) off_pi] : nullptr;
+            int* off_hand = off_tok ? &g_offs.ring_hand[(size_t) off_pi] : nullptr;
             for (int i = 0; i < S; ++i) {
                 const int e = top[i];
                 if (W.seen_stamp[e] == stp) {   // a second token of this call on an expert missing in it
                     late[i] = W.seen_late[e];
+                    if (off_tok) {   // (the pointer the first one took: the same bytes, read twice)
+                        where[i] = nullptr, slot_of[i] = -1, off_slot[i] = -1;
+                        if (late[i] != 2)
+                            for (int j = 0; j < i; ++j)
+                                if (top[j] == e && late[j] == late[i]) {
+                                    where[i] = where[j], off_slot[i] = off_slot[j];
+                                    break;
+                                }
+                        continue;
+                    }
                     where[i] = EC.has(l, e) ? EC.get(Ly, l, e, tick, cst, nullptr, false, false)
                                             : (g_lend.on ? g_lend.ptr[(size_t) l * c.E + e] : nullptr);
                     slot_of[i] = where[i] && EC.has(l, e) ? EC.last_handle : -1;
                     continue;
                 }
                 if (EC.has(l, e)) {
+                    if (off_tok) {   // (the tier's slot read where it stands: no EC.get, nothing to evict)
+                        auto& P = EC.pools[(size_t) EC.layer_pool[l]];
+                        const int s = EC.loc[(size_t) l * c.E + e];
+                        where[i] = P.data + (size_t) s * P.slot_bytes;
+                        slot_of[i] = -1;
+                        ++EC.hits;
+                        if (g_promote) P.used[(size_t) s] = tick;   // (a promotion this visit must not take it)
+                        continue;
+                    }
                     where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
                     slot_of[i] = EC.last_handle;
                     if (EC.slot_sseq(EC.last_handle) > g_seq_done) late[i] = 1;   // still arriving from a lazy copy
@@ -4902,7 +5002,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 // a miss: the CPU's or the link's, whichever is free first (IK2_CPU_FRAC: the share picked above)
                 if (cpu_lane && (g_cpu_frac > 0 ? cpu_first(e) : acc_cpu + g_t_cpu <= acc_up + g_t_up)) {
                     late[i] = 2, acc_cpu += g_t_cpu;
-                    if (g_cpu_lazy) {   // a slot for its blocks, copied in afterwards
+                    if (g_cpu_lazy && !off_tok) {   // a slot for its blocks, copied in afterwards
                         where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
                         slot_of[i] = EC.last_handle;
                         lazy[n_lazy++] = i;
@@ -4910,6 +5010,26 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                         ++EC.misses;
                         where[i] = nullptr, slot_of[i] = -1;
                     }
+                } else if (off_tok && g_promote && EC.promote_slot(l, e, tick) >= 0) {
+                    // (IK2_PROMOTE: into a tier slot nothing is using - the copy is the visit's own, on its copy
+                    //  stream, and the expert is a hit from the next token on.  The tier's tables are stale now.)
+                    const auto& P = EC.pools[(size_t) EC.layer_pool[l]];
+                    late[i] = 1, acc_up += g_t_up;
+                    where[i] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                    slot_of[i] = -1, off_slot[i] = -1;
+                    ++EC.misses;
+                    urgent[n_urgent++] = i;
+                    ++n_promoted;
+                    g_offs.tick = 0;   // (off_tables rebuilds from loc on the next use)
+                } else if (off_tok) {   // (the offload ring: copied on the visit's copy stream, freed below)
+                    const int r = *off_hand;
+                    *off_hand = (r + 1) % off_st->n;
+                    if (cst != g_s) CU(cudaStreamWaitEvent(cst, (*off_rf)[(size_t) r], 0));
+                    late[i] = 1, acc_up += g_t_up;
+                    where[i] = off_st->data + (size_t) r * off_st->sb;
+                    slot_of[i] = -1, off_slot[i] = r;
+                    ++EC.misses;
+                    urgent[n_urgent++] = i;
                 } else {
                     late[i] = 1, acc_up += g_t_up;
                     where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
@@ -5115,6 +5235,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 CU(cudaMemcpyAsync(W.y32 + (size_t) (nh + nw) * C, yh, (size_t) n_jobs * C * 4, cudaMemcpyHostToDevice,
                                    g_s));
             }
+            if (off_tok)   // (the visit's launches have the ring's slots: the next visit may reuse them)
+                for (int i = 0; i < S; ++i)
+                    if (late[i] == 1 && off_slot[i] >= 0) CU(cudaEventRecord((*off_rf)[(size_t) off_slot[i]], g_s));
             if (g_fuse && T == 1 && !g_rec) {
                 // (IK2_FUSE: the combine, the short conv, the stream and the residual in one launch - the fusion the
                 //  resident path has always taken (moe_combine_conv); the kernels' own test has the two to the bit.
@@ -6064,6 +6187,10 @@ int main(int argc, char** argv) {
         g_tail_skip = 0;
     }
     g_vweight = getenv("IK2_VWEIGHT") && std::atoi(getenv("IK2_VWEIGHT")) != 0;
+    g_promote = getenv("IK2_PROMOTE") && std::atoi(getenv("IK2_PROMOTE")) != 0;
+    if (g_promote)
+        std::printf("expert promotion: a link miss takes an idle tier slot, the victim chosen as the cache chooses it "
+                    "(IK2_PROMOTE)\n");
     g_cpu_meas = getenv("IK2_CPU_MEAS") && std::atoi(getenv("IK2_CPU_MEAS")) != 0;
     g_fuse = getenv("IK2_FUSE") && std::atoi(getenv("IK2_FUSE")) != 0;
     g_droute = getenv("IK2_DROUTE") && std::atoi(getenv("IK2_DROUTE")) != 0;
@@ -6624,6 +6751,8 @@ int main(int argc, char** argv) {
         if (g_pv_sk > 0)
             std::printf("pv split: the prefill's PV GEMM with K split %d ways (IK2_PVSK), %.1f MiB of fp32 partials\n",
                         g_pv_sk, (double) g_pv_sk * Work::kRelbRows * (double) (c.H * c.D) * 4.0 / 1048576.0);
+        if (std::getenv("IK2_AT4") && std::atoi(std::getenv("IK2_AT4")) != 0)   // (the full layers' decode attention)
+            std::printf("attention: the full layers' decode split, a lane a key (IK2_AT4), nk >= 1024\n");
         std::fflush(stdout);
     }
     size_t fr = 0, tot = 0;
@@ -7141,8 +7270,29 @@ int main(int argc, char** argv) {
                                                                     ? std::clamp(std::atoi(getenv("IK2_DRAFT_WIDTH")), 2, 8)
                                                                     : ik2::draft::kBlock) * c.K))
                                      : 8;
+    // IK2_TIER_ORDER=layers: the VRAM tier holds whole layers - the most layer visits a byte first (the looped
+    //  core's 6 .. 17), inside a layer by picks - instead of every expert by its picks a byte.  A visit whose laye
+    //  is whole goes straight through; one with a miss waits for the copy.  Only which experts sit in VRAM changes.
+    //  Unset / picks: v1.1.82's order, bit for bit.  The warm below and the lending take the same order.
+    std::vector<int> tier_order;
+    if (g_off_want && d == 0 && !off_value.empty()) {
+        const int want = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
+        if (want == 1) {
+            std::vector<size_t> sb((size_t) c.n_layer);
+            for (int l = 0; l < c.n_layer; ++l) sb[(size_t) l] = M.L[l].slot_bytes;
+            tier_order = ik2::tier::layer_order(g_layer_visits, sb, off_value, c.E);
+            g_tier_rank = ik2::tier::ranks(tier_order);
+            std::printf("vram tier: whole layers, the most layer visits a byte first, inside a layer by picks "
+                        "(IK2_TIER_ORDER=layers)\n");
+        } else if (want == 0) {
+            std::printf("vram tier: picks a byte (IK2_TIER_ORDER=picks, the default order)\n");
+        } else if (getenv("IK2_TIER_ORDER") && *getenv("IK2_TIER_ORDER")) {
+            std::printf("IK2_TIER_ORDER=%s: not an order (layers / picks), picks a byte\n", getenv("IK2_TIER_ORDER"));
+        }
+    }
     EC.stale_on = g_stale, EC.last_pos = g_layer_last;   // (IK2_STALE's visit positions)
-    EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, off_value.empty() ? nullptr : &off_value, df_floor);
+    EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, off_value.empty() ? nullptr : &off_value, df_floor,
+            tier_order.empty() ? nullptr : &tier_order);
     if (g_off_want && d == 0) g_lend.value = off_value;   // (IK2_KVLEND: what to lend, the profile's picks)
     if (g_off_want && d == 0 && g_decay) {   // (IK2_DECAY: the profile seeds the decayed counts, the picks fold in live)
         g_decay_u.assign((size_t) c.n_layer * c.E, 0.0);
@@ -7181,7 +7331,11 @@ int main(int argc, char** argv) {
                             if (!g_ep || ep_owner(l, e) == d) idx.push_back(l * c.E + e);
                 // the most picked first; the chosen ones then go in least picked first, so that the evictions that
                 // start from the oldest take the least picked
-                std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+                // (IK2_TIER_ORDER=layers: the tier's whole-layer order, as the pools were sized)
+                if (g_tier_rank.size() == (size_t) c.n_layer * c.E)
+                    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+                else
+                    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
                 const int k = std::min((int) idx.size(), EC.pools[p].n_active);
                 for (int i = k - 1; i >= 0; --i) {
                     const int l = idx[i] / c.E, e = idx[i] % c.E;
@@ -7355,6 +7509,22 @@ int main(int argc, char** argv) {
                     "memory through %zu staging pools (%.2f GiB); tokens take the resident path's launches%s\n",
                     n_tier, c.n_layer * c.E, EC.total_bytes() / 1073741824.0, g_offs.stage.size(), st_b / 1073741824.0,
                     g_graph ? ", a CUDA graph each" : "");
+        if (!g_tier_rank.empty()) {   // (IK2_TIER_ORDER=layers: what the whole-layer tier holds, and of the picks)
+            int whole = 0;
+            for (int l = 0; l < c.n_layer; ++l) {
+                int have = 0;
+                for (int e = 0; e < c.E; ++e) have += EC.loc[(size_t) l * c.E + e] >= 0;
+                whole += have == c.E;
+            }
+            double hit = 0, all = 0;
+            for (int i = 0; i < c.n_layer * c.E; ++i)
+                all += off_value[(size_t) i], hit += EC.loc[(size_t) i] >= 0 ? off_value[(size_t) i] : 0.0;
+            std::string core = c.n_pass > 1 ? " (looped layers " + std::to_string(c.core0) + " .. " +
+                                                 std::to_string(c.core1 - 1) + " first)" : "";
+            std::printf("vram tier: whole layers, the most layer visits a byte first%s, inside a layer by picks: "
+                        "%d of %d layers whole, %.1f%% of the profile's picks\n", core.c_str(), whole, c.n_layer,
+                        all > 0 ? 100.0 * hit / all : 0.0);
+        }
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
