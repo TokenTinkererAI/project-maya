@@ -4263,9 +4263,13 @@ __global__ void experts_gate_up_swiglu_kernel(const uint8_t* const* blob, const 
     }
 }
 
+// (IK2_DOWNREG: the generic down kernel's rows as a device function, so two kernels can share them: the one the engine
+//  has always launched and, beside it, the same rows under __launch_bounds__(threads, 4).  ptxas fits that one in 115
+//  registers (from 168), so four blocks hold an SM where 168 put three.  Same expressions, same order: the pass only
+//  changes how many blocks run.)
 template <int WARPS, int ROWS>
-__global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, size_t off_down, const uint16_t* h,
-                                    int C, int F, size_t rb_down, float* y) {
+__device__ __forceinline__ void experts_down_rows(const uint8_t* const* blob, int ty_down, size_t off_down,
+                                                  const uint16_t* h, int C, int F, size_t rb_down, float* y) {
     extern __shared__ float xs[];
     const int s = blockIdx.y;
     load_xs_f16(h + (size_t) s * F, F, xs);
@@ -4289,6 +4293,20 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, siz
             j += 1;
         }
     }
+}
+
+template <int WARPS, int ROWS>
+__global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, size_t off_down, const uint16_t* h,
+                                    int C, int F, size_t rb_down, float* y) {
+    experts_down_rows<WARPS, ROWS>(blob, ty_down, off_down, h, C, F, rb_down, y);
+}
+
+// (IK2_DOWNREG=1: the same rows, four blocks to an SM instead of three - 115 registers, no stack added)
+template <int WARPS, int ROWS>
+__global__ void __launch_bounds__(WARPS * 32, 4)
+experts_down_kernel_lb4(const uint8_t* const* blob, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
+                        size_t rb_down, float* y) {
+    experts_down_rows<WARPS, ROWS>(blob, ty_down, off_down, h, C, F, rb_down, y);
 }
 
 
@@ -7812,12 +7830,24 @@ void launch_experts_gate_up(const uint8_t* const* blob, const int* tok, int S, i
     experts_gate_up_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(
         blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), gu);
 }
+// (IK2_DOWNREG: the four-block instance.  Off: the kernel the engine has always launched, unchanged.)
+static bool downreg_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("IK2_DOWNREG");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
 template <int WARPS, int ROWS>
 void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C,
                          int F, float* y, cudaStream_t s) {
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) S);
-    experts_down_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
-        blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
+    if (downreg_on())
+        experts_down_kernel_lb4<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
+            blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
+    else
+        experts_down_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
+            blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
 }
 
 // (IK2_TUNE: the flag the dots read - a __constant__ set once from the host; the dots' read of it is a uniform,
