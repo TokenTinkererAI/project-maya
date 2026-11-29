@@ -318,6 +318,9 @@ double g_t_cpu = 0.5e-3, g_t_up = 0.36e-3;   // seconds an expert: the pool's (m
 bool g_sync_kill = false;    // IK2_SYNC_KILL: a visit's routing D2H waited on from the host, not by the stream
 bool g_stale = false;        // IK2_STALE: eviction first takes an expert whose layer is behind the visit running
 bool g_vweight = false;      // IK2_VWEIGHT: the tier's pool shares by the visits a layer gets a token
+// (IK2_PROMOTE: a link miss in the token path may take a tier slot - one nothing is using and with no copy of its own
+//  in flight - instead of only the offload ring, so a fetched expert is a hit the next token.  Off: (c)'s behaviour.)
+bool g_promote = false;
 bool g_cpu_meas = false;     // IK2_CPU_MEAS: the CALIB lane costs pick the visit's CPU share (the mm3 argmin)
 bool g_fuse = false;         // IK2_FUSE: the host token path's combine + short conv as the resident path's one launch
 // (IK2_CACHE_BIAS=F, default 0.15, 0: off - the router's score of an expert the VRAM tier holds gets F, before the
@@ -1243,6 +1246,48 @@ struct ExpertCache {
         uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
         if (copy) copy_in(Ly, e, dst, st);
         return dst;
+    }
+    // (IK2_PROMOTE: the slot the token path may take for a link miss - chosen the way alloc_slot chooses one, so a
+    //  promoted expert is evicted when the cache would have evicted it and not before: the free list first, else the
+    //  two-tier lists in alloc_slot's order (prob while it is over its cap or main is empty, then main, then the
+    //  other), and from a list's front - its oldest - the first slot that passes the safety test: nothing asked for
+    //  it this tick (used < t), its own blocks have landed (sseq past the lazy ring's last finished batch), and it is
+    //  not lent out.  #1262's condition: no copy in flight.  -1: no such slot, and the miss stays in the ring.)
+    int promote_slot(int l, int e, uint64_t t) {
+        const int p = layer_pool[l];
+        Pool& P = pools[(size_t) p];
+        int best = -1;
+        if (P.free_head >= 0) {
+            best = P.free_head;
+            P.free_head = P.next[best];
+            P.next[best] = P.prev[best] = -1;
+        } else {
+            auto first_safe = [&](int q) {
+                for (int s = q == 1 ? P.prob_head : P.main_head; s >= 0; s = P.next[s])
+                    if (P.used[s] < t && P.sseq[s] <= g_seq_done) return s;
+                return -1;
+            };
+            const bool prob_first = P.prob_sz > P.prob_cap || P.main_sz == 0;
+            best = prob_first ? first_safe(1) : first_safe(2);
+            if (best < 0) best = prob_first ? first_safe(2) : first_safe(1);
+        }
+        if (best < 0) return -1;
+        const int idx = l * E + e;
+        if (P.owner[best] >= 0) {
+            loc[P.owner[best]] = -1;
+            ghost_at[P.owner[best]] = P.ghost_seq;
+        }
+        ++P.ghost_seq;
+        const bool is_ghost = ghost_at[idx] != 0 && (P.ghost_seq - ghost_at[idx]) <= (uint64_t) P.n_slots;
+        unlink(P, best);
+        P.owner[best] = idx;
+        P.used[best] = t;
+        P.sseq[best] = 0;
+        P.freq[best] = is_ghost ? 1 : 0;
+        push_back(P, is_ghost ? 2 : 1, best);
+        loc[idx] = best;
+        last_handle = (p << 20) | best;
+        return best;
     }
     // (IK2_STALE: a slot whose expert's layer has had its last visit of this token sweep - it cannot be asked for again
     //  before the next token, so it leaves first; least recently used of those.  -1: none such)
@@ -4912,6 +4957,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             const double dr_s1 = g_droute ? now() : 0.0;
             if (g_droute) g_dr_split += dr_s1 - dr_h0;
             int off_slot[64] = {};
+            int n_promoted = 0;
             auto* off_st = off_tok ? &g_offs.stage[(size_t) off_pi] : nullptr;
             auto* off_rf = off_tok ? &g_offs.ring_free[(size_t) off_pi] : nullptr;
             int* off_hand = off_tok ? &g_offs.ring_hand[(size_t) off_pi] : nullptr;
@@ -4936,10 +4982,12 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 }
                 if (EC.has(l, e)) {
                     if (off_tok) {   // (the tier's slot read where it stands: no EC.get, nothing to evict)
-                        const auto& P = EC.pools[(size_t) EC.layer_pool[l]];
-                        where[i] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                        auto& P = EC.pools[(size_t) EC.layer_pool[l]];
+                        const int s = EC.loc[(size_t) l * c.E + e];
+                        where[i] = P.data + (size_t) s * P.slot_bytes;
                         slot_of[i] = -1;
                         ++EC.hits;
+                        if (g_promote) P.used[(size_t) s] = tick;   // (a promotion this visit must not take it)
                         continue;
                     }
                     where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
@@ -4962,6 +5010,17 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                         ++EC.misses;
                         where[i] = nullptr, slot_of[i] = -1;
                     }
+                } else if (off_tok && g_promote && EC.promote_slot(l, e, tick) >= 0) {
+                    // (IK2_PROMOTE: into a tier slot nothing is using - the copy is the visit's own, on its copy
+                    //  stream, and the expert is a hit from the next token on.  The tier's tables are stale now.)
+                    const auto& P = EC.pools[(size_t) EC.layer_pool[l]];
+                    late[i] = 1, acc_up += g_t_up;
+                    where[i] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                    slot_of[i] = -1, off_slot[i] = -1;
+                    ++EC.misses;
+                    urgent[n_urgent++] = i;
+                    ++n_promoted;
+                    g_offs.tick = 0;   // (off_tables rebuilds from loc on the next use)
                 } else if (off_tok) {   // (the offload ring: copied on the visit's copy stream, freed below)
                     const int r = *off_hand;
                     *off_hand = (r + 1) % off_st->n;
@@ -6128,6 +6187,10 @@ int main(int argc, char** argv) {
         g_tail_skip = 0;
     }
     g_vweight = getenv("IK2_VWEIGHT") && std::atoi(getenv("IK2_VWEIGHT")) != 0;
+    g_promote = getenv("IK2_PROMOTE") && std::atoi(getenv("IK2_PROMOTE")) != 0;
+    if (g_promote)
+        std::printf("expert promotion: a link miss takes an idle tier slot, the victim chosen as the cache chooses it "
+                    "(IK2_PROMOTE)\n");
     g_cpu_meas = getenv("IK2_CPU_MEAS") && std::atoi(getenv("IK2_CPU_MEAS")) != 0;
     g_fuse = getenv("IK2_FUSE") && std::atoi(getenv("IK2_FUSE")) != 0;
     g_droute = getenv("IK2_DROUTE") && std::atoi(getenv("IK2_DROUTE")) != 0;
