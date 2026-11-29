@@ -1525,3 +1525,59 @@ The unstaged AT4 kernel measured -11.1 pct off the eight full-attention visits b
 - Enabled: backup `.bak-pre-at4`, one line `25a26 > "IK2_AT4": "1",` after `IK2_PROMOTE`; env 19 -> **20 keys**; config md5 `31991d6ecbc87bfabdf613ac1363122b` -> **`0873c013f52352246db2be68c1f67781`**. Server pid 1564951 / engine 1564965, `/proc` env `IK2_CPU_FRAC=0.5 IK2_PROMOTE=1 IK2_AT4=1 IK2_SC_MB=512`, `/v1/models` 200, chat 200, `no slot free` 0. Downtime 61.4 min.
 - Deviations: the numeric gate ran at `--chunk 1` rather than `--chunk 4096` (4096 provably never enters the kernel); one of six 40k ON streams differed (`1c15a89ca9` vs `e3830cb138`) â€” the promotion/adaptive-split non-determinism, five of six identical; the optional 100K pair was skipped because the 40k result settled the decision.
 - **Status change**: decode attention is no longer "closed at 11.1 pct unshipped" â€” the 11.1 pct is now IN, and the only attention work still closed is shared-memory staging (+9.7 pct worse) and the P-split increase (slower).
+
+### Score-budget re-price at the current binary (2026-11-29, lab, branch lab-a2 @ 33299b2c): 768 buys -3.9 pct prefill, not -12, and costs 1.6-1.9 pct decode
+
+The old curve (-5.95 pct per 128 MiB, 512 -> 768 = -12 pct) predated PV split-K, expert promotion and AT4, so it was re-taken at 99,674 tokens (`--gen 1`, live knobs + `IK2_SCFP16=1`, one run an arm, all on a monotone curve within 6 pct of neighbours).
+
+| `IK2_SC_MB` | prefill s | tok/s | Tq | tier slots | hits/misses | copied GiB |
+|---|---|---|---|---|---|---|
+| unset (256 MiB) | 447.43 | 222.8 | 42 | 419 | 27,792 / 57,813 | 218.9 |
+| 384 | 420.38 | 237.1 | 64 | 364 | 24,387 / 61,108 | 231.9 |
+| **512 (live)** | **416.30** | **239.4** | 85 | 301 | 20,414 / 65,356 | 248.7 |
+| 640 | 412.31 | 241.7 | 106 | 239 | 16,180 / 69,808 | 266.7 |
+| 768 | **399.95** | **249.2** | 128 | 177 | 11,783 / 74,464 | 285.4 |
+
+- Shape: steep at the bottom (256->384 -6.1 pct), flat in the middle (384->512 -1.0, 512->640 -0.96), steep again at 768 (-3.0 from 640). **512->768 = -16.35 s / -3.93 pct** where the old curve implied -11.9 pct.
+- Why it shrank: the budget now buys query-tile height (Tq 85 -> 128) but is paid in tier slots (301 -> 177) and host traffic (248.7 -> 285.4 GiB copied), and PV split-K already took most of the attention-pass cost the old curve harvested. `640` is not a useful middle.
+- Decode cost, 40k `--gen 128`, 2 runs an arm interleaved: 512 **55.20** ms/token vs 768 **56.10** (both pairs consistent) = **+0.90 ms/token, +1.63 pct**.
+- 100K prompt + 32 decode: prefill 415.50 vs 400.15 s; decode 67.7 vs **69.0 ms/token (+1.9 pct)**.
+- Net per 100K request with a normal output length: **-15.4 s prefill against ~0.3-0.4 s of extra decode** — it pays for itself at any realistic output length; the +1.6-1.9 pct decode is paid on every token, so the trade is prompt-heavy workloads only. Not enabled (owner's call); config untouched, md5 `0873c013…`.
+- No code change, so no build/tests/identity run; server restored UP (pid 1571395 / engine 1571402, env `IK2_PROMOTE=1 IK2_AT4=1 IK2_SC_MB=512`), `/v1/models` 200, chat 200. Downtime 63.6 min. Logs `/tmp/sc-*.log`; the fixer's first summary pass died on a tuple/match bug and every number was re-derived from the per-arm logs.
+- **Decision (owner, 2026-11-29): stay on `IK2_SC_MB=512`.** The -16.4 s per 100K prompt does not justify +1.6-1.9 pct decode on every token on an interactive box. Config unchanged, md5 `0873c013f52352246db2be68c1f67781`; no further score-budget work queued.
+### Lossless decode cluster (2026-11-29, lab, branch lab-a2 @ d4bfe709): one item shipped, the D2H was never the stall
+
+Three items commissioned as the lossless decode cluster, each behind its own gate, acceptance >= 1.5 ms/token at 40k for the headline item.
+
+**Step 1 - routing D2H overlap: NULL, stopped by its own rule.**
+`IK2_DROUTE=1`, decode only (prompt65, `--gen 256`, 12,288 decode visits = 256 x 48):
+```
+device routing: 12288 visits, the routing D2H waited 0.640 ms, the host's orchestration after it 0.045 ms
+[split 0.000, lookups 0.000, copies 0.024, lane's jobs 0.005, tables 0.000, pack H2D 0.004,
+ launches 0.011 (wait 0.001 + kernels 0.004/0.003/0.001/0.001)], the lane's wait 0.104 ms a visit
+```
+The D2H wait is **0.640 ms over 12,288 visits = 0.05 us/visit**, i.e. nothing. The host is already *behind* the GPU, so by the time it reaches the sync the result has landed. There is nothing to hide, and the 3.65 ms of inter-kernel gaps is not this.
+
+What the gaps ARE: the host's own orchestration, **45 us/visit = 2.16 ms/token** (copies 24 us, launches 11 us, lane jobs 5 us, pack H2D 4 us) - enqueue cost, not a stall. Of the three shapes in the brief, only (b) device-side table build could touch it, and it does not fit the lane contract: the picks are needed host-side for the CPU split, and the tables depend on that split. No code written, nothing shipped.
+
+**Step 2 - `experts_down_kernel` occupancy: SHIPPED (`d4bfe709`).**
+The brief's target (REG 168 -> 160) is arithmetically impossible: 4 blocks x 128 threads needs **REG <= 128** (65536/512). The real cut is a quarter, and ptxas makes it:
+```
+experts_down_kernel<4,4>       REG 168  STACK 16  -> 3 blocks/SM (12 warps)
+experts_down_kernel_lb4<4,4>   REG 115  STACK 16  -> 4 blocks/SM (16 warps)
+```
+Same rows, same dot order - the body moved into one `__device__` function both kernels call; only `__launch_bounds__(WARPS*32, 4)` differs. Gate `IK2_DOWNREG=1`, default OFF.
+| arm | 40k `--gen 128`, 3 runs | mean | shallow, 6 rotated rounds |
+|---|---|---|---|
+| OFF | 54.96 / 55.12 / 55.28 ms | **55.12** | 22.920 tok/s median |
+| ON | 54.49 / 54.33 / 54.33 ms | **54.38** | 23.335 tok/s median |
+**-0.74 ms/token at 40k (-1.34 pct), +1.8 pct shallow**; 40k streams `e3830cb138` in all six runs. Numeric (`--score @ids-4200 --chunk 1`): NLL 2.306053 -> 2.278119 (ON better), every position differs in the last digits - the adaptive CPU-lane split moving which experts the lane computes, not the rows' arithmetic (same code). Identity with gates unset, twice: `1c874e32e7023ab4` / 2.754963 / 15.720465, greedy `de1aa7dbdeb2be5a`. `ik2_kernels_test` all passed in both states.
+Enabled: config md5 `0873c013f52352246db2be68c1f67781` -> `0adbd0f6408838be50244522ea6c822d`, 21 env keys, engine env confirms `IK2_DOWNREG=1`.
+
+**Step 3 - hit/miss expert launch fusion: NOT SHIPPED, ceiling measured.**
+All of a visit's launches cost **11 us** total (DROUTE `launches 0.011`); fusing the HIT/MISS pair (4 launches -> 2) saves at most ~5 us/visit = **0.24 ms/token**, well under the bar, and it would give up the current overlap where the HIT part runs while the WAIT part's copies are still landing. Related probe while the DROUTE pointed at the 24 us of copy enqueues: `IK2_DCBATCH=1` = 55.12 vs 55.24 ms/token (noise), alone and combined with DOWNREG. Not enabled.
+
+**Prediction vs result, stated:** I estimated the cluster at -4 to -5 ms/token. Measured: **-0.74 ms, one item shipped**. The estimate rested on the audit's "3.65 ms of gaps unless the routing D2H is removed"; the D2H turned out to be already covered, and the gaps are enqueue cost that no gate here can remove. The remaining 2.16 ms of host orchestration is only addressable by moving table construction onto the device, which the CPU-lane contract blocks.
+
+**Push (deferred from the lab, done from the Windows clone):** the lab has no git credentials for the fork, so the transfer was bundled (`4e362e79..lab-a2`, 6 commits) and applied on Windows. The five commits before `d4bfe709` were authored/committed **`lab <lab@lab>`** in violation of the account rule; they were rebased with `--reset-author` (identity-only, `git diff` to the lab tip empty) and merged with the two Windows-only commits (`3a9e6990` warm-up, `1c8f8d72` records) into **`917a7c9f`**, pushed as `4e362e79..917a7c9f`, remote ref verified equal. History: `893219d4` #1262 guard, `75d22725` token path keeps its lane, `6d791c69` tier order (off), `467aa0f0` promotion, `c4c2fa19` AT4, `05c1f20e` DOWNREG.
+Caveat to keep: the fork tip now carries lab-only code (tier-order, promotion, AT4, DOWNREG) that has **not been compiled on Windows** - all of it is env-gated off by default, but a Windows rebuild now pulls it in.
