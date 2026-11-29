@@ -6751,6 +6751,8 @@ int main(int argc, char** argv) {
         if (g_pv_sk > 0)
             std::printf("pv split: the prefill's PV GEMM with K split %d ways (IK2_PVSK), %.1f MiB of fp32 partials\n",
                         g_pv_sk, (double) g_pv_sk * Work::kRelbRows * (double) (c.H * c.D) * 4.0 / 1048576.0);
+        if (std::getenv("IK2_AT4") && std::atoi(std::getenv("IK2_AT4")) != 0)   // (the full layers' decode attention)
+            std::printf("attention: the full layers' decode split, a lane a key (IK2_AT4), nk >= 1024\n");
         std::fflush(stdout);
     }
     size_t fr = 0, tot = 0;

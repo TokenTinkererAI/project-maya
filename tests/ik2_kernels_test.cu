@@ -1459,6 +1459,88 @@ void test_attn_decode() {
     for (float* p : {dk, dv, dq, dr, ds, dp, scratch, dout}) cudaFree(p);
 }
 
+float e4m3fn_to_f32_host(uint8_t q);   // (defined further down, beside its own test)
+
+// (IK2_AT4: the full layers' lane-a-key split kernel, at a depth where it actually runs (nk >= 1024, R = 3, window
+//  full), against the double-precision reference the cases above use.  Both gate states run this case: with IK2_AT4
+//  unset the same cases go through attn_split_at2_kernel, so the two are compared against one answer.)
+void test_attn_decode_at4() {
+    const int H = 24, KV = 8, D = 128, d_rel = 16, ctx = 5200;
+    struct Case { int nk, kv_cap; const char* name; };
+    const Case cases[] = {{2500, 0, "at4: 2500 keys"}, {5000, 0, "at4: 5000 keys"}, {2500, 2500, "at4: ring path"}};
+    std::mt19937 rng(4242);
+    auto u = [&]() { return (float) ((int) (rng() % 2001) - 1000) / 700.0f; };
+    auto q = fvec((size_t) H * D, 0.0f), r = fvec((size_t) H * d_rel, 0.0f), sink = fvec(H, 0.0f),
+         proj = fvec((size_t) 1024 * d_rel, 0.0f);
+    for (auto& x : q) x = u();
+    for (auto& x : r) x = u();
+    for (auto& x : sink) x = u() * 0.5f;
+    for (auto& x : proj) x = u() * 0.25f;
+    const size_t n = (size_t) ctx * KV * D;
+    std::vector<uint8_t> k8(n), v8(n);
+    std::vector<uint16_t> k16(n), v16(n);
+    for (size_t i = 0; i < n; ++i) {   // (finite E4M3FN bytes: bit 7 the sign, bits 6..1 the rest; no 0x7F/0xFF)
+        // (a realistic fp8 magnitude: exponent 0..7 -> |value| <= 2, as the scaled cache holds - the whole byte
+        //  range would make the fp32 sums' rounding larger than the arbiter's tolerance, for at2 as much as at4)
+        k8[i] = (uint8_t) (((rng() & 1) << 7) | ((rng() % 8) << 3) | (rng() % 8));
+        v8[i] = (uint8_t) (((rng() & 1) << 7) | ((rng() % 8) << 3) | (rng() % 8));
+        k16[i] = f2h_host(u());
+        v16[i] = f2h_host(u());
+    }
+    float *dq = dev(q), *dr = dev(r), *ds = dev(sink), *dp = dev(proj);
+    uint8_t *dk8 = dev_n<uint8_t>(n), *dv8 = dev_n<uint8_t>(n);
+    uint16_t *dk16 = dev_n<uint16_t>(n), *dv16 = dev_n<uint16_t>(n);
+    cudaMemcpy(dk8, k8.data(), n, cudaMemcpyHostToDevice), cudaMemcpy(dv8, v8.data(), n, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk16, k16.data(), n * 2, cudaMemcpyHostToDevice), cudaMemcpy(dv16, v16.data(), n * 2, cudaMemcpyHostToDevice);
+    float* scratch = dev_n<float>((size_t) H * 130 * 256);
+    float* dout = dev_n<float>((size_t) H * D);
+    const float scale = 1.0f / std::sqrt(128.0f);
+    for (int fp8 = 0; fp8 < 2; ++fp8)
+        for (const Case& cs : cases) {
+            const int extent = 1024, window = 1 << 30;
+            // the 128 dims of a key, as float (what the kernel's decode produces)
+            auto val = [&](int pos, int kvhead, int d, bool is_v) -> double {
+                const size_t i = (size_t) (cs.kv_cap > 0 ? pos % cs.kv_cap : pos) * KV * D + (size_t) kvhead * D + d;
+                return fp8 ? (double) e4m3fn_to_f32_host(is_v ? v8[i] : k8[i])
+                           : (double) h2f_host(is_v ? v16[i] : k16[i]);
+            };
+            if (fp8) k::attn_decode_fp8(dq, dr, ds, dk8, dv8, cs.kv_cap, H, KV, D, 0, cs.nk, cs.nk - 1, scale,
+                                        1.0f, dp, d_rel, extent, window, scratch, dout, 0, 0, 0, 0);
+            else k::attn_decode_f16(dq, dr, ds, dk16, dv16, cs.kv_cap, H, KV, D, 0, cs.nk, cs.nk - 1, scale, dp,
+                                    d_rel, extent, window, scratch, dout, 0);
+            std::vector<double> want((size_t) H * D);
+            for (int h = 0; h < H; ++h) {
+                const int g = h / (H / KV);
+                std::vector<double> l(cs.nk);
+                double m = sink[h];
+                for (int j = 0; j < cs.nk; ++j) {
+                    const int dist = (cs.nk - 1) - j;
+                    double a = 0;
+                    for (int d = 0; d < D; ++d) a += (double) q[(size_t) h * D + d] * val(j, g, d, false);
+                    a *= scale;
+                    if (dist < extent)
+                        for (int e = 0; e < d_rel; ++e) a += (double) r[(size_t) h * d_rel + e] * proj[(size_t) dist * d_rel + e];
+                    l[j] = a;
+                    m = std::max(m, a);
+                }
+                double sum = std::exp(sink[h] - m);
+                for (int j = 0; j < cs.nk; ++j) sum += std::exp(l[j] - m);
+                for (int d = 0; d < D; ++d) {
+                    double o = 0;
+                    for (int j = 0; j < cs.nk; ++j)
+                        o += std::exp(l[j] - m) / sum * val(j, g, d, true);
+                    want[(size_t) h * D + d] = o;
+                }
+            }
+            char nm[80];
+            std::snprintf(nm, sizeof nm, "%s (%s, IK2_AT4=%s)", cs.name, fp8 ? "fp8" : "f16",
+                          getenv("IK2_AT4") ? "1" : "0");
+            expect(nm, host(dout, want.size()), want, 2e-4, 1e-6);
+        }
+    for (float* p : {dq, dr, ds, dp, scratch, dout}) cudaFree(p);
+    cudaFree(dk8), cudaFree(dv8), cudaFree(dk16), cudaFree(dv16);
+}
+
 void test_argmax() {
     // argmax_sum: multi-block (200058), single-block (777), null b/c, unaligned, and tie-breaking (lower index)
     {
@@ -3507,6 +3589,7 @@ int main() {
     test_iq_ref();
     test_experts_mv();
     test_attn_decode();
+    test_attn_decode_at4();
     test_mv_blocks();
     test_experts_grouped();
     test_attn_multi();
