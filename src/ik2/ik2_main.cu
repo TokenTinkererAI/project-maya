@@ -4808,10 +4808,16 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        // (#1262: with the offload tier active this branch evicts ExpertCache slots the fetch path is holding, and a
-        //  turn that adds at most 8 tokens then read an expert the prompt pass had moved - a crash on Windows, wrong
-        //  tokens on Linux.  Resident runs (no tier) keep the branch exactly as it was; the upstream fix, b7b0675b.)
-        if (g_mv && S <= 64 && !g_off) {
+        // (#1262: with the offload tier active the token path may not take ExpertCache slots - EC.get evicts the ones
+        //  the fetch path is holding, and a turn that adds at most 8 tokens then read an expert the prompt pass had
+        //  moved: a crash on Windows, wrong tokens on Linux.  It keeps its slots instead (off_tok below): the tier's
+        //  are read where they stand and the link's misses are staged in the offload ring, and the CPU lane's share is
+        //  the token path's own (IK2_CPU_FRAC) - the fix's point without the lane going idle.  A visit wider than the
+        //  ring with no lane: the offload path, as since de595c3f.)
+        const bool off_tok = g_off && !EC.pools.empty() && g_offs.pool[l] >= 0;
+        const int off_pi = off_tok ? g_offs.pool[l] : 0;
+        const int off_ring = off_tok ? g_offs.stage[(size_t) off_pi].n : 0;
+        if (g_mv && S <= 64 && (!g_off || S <= off_ring || (cpu_lane && g_cpu_frac > 0))) {
             const double te0 = now();
             // the token path: each slot (token t's pick i) its expert's blob straight from the cache
             // The slots already in VRAM first, then the ones copied in now: the first group's experts run while the
@@ -4873,6 +4879,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     else if (over < 1.05) g_cpu_share = std::min(g_cpu_frac, g_cpu_share + 0.02);
                 }
             }
+            if (off_tok && n_miss - n_cpu > off_ring && cpu_lane && g_cpu_frac > 0)
+                n_cpu = n_miss - off_ring;   // (the ring's slots: the lane takes the rest, its share or not)
             auto cpu_first = [&](int e) {
                 for (int i = 0; i < n_cpu; ++i)
                     if (miss_e[i] == e) return true;
@@ -4883,16 +4891,37 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             //  the lend area's) are what the host cannot avoid, and are counted after this point.)
             const double dr_s1 = g_droute ? now() : 0.0;
             if (g_droute) g_dr_split += dr_s1 - dr_h0;
+            int off_slot[64] = {};
+            auto* off_st = off_tok ? &g_offs.stage[(size_t) off_pi] : nullptr;
+            auto* off_rf = off_tok ? &g_offs.ring_free[(size_t) off_pi] : nullptr;
+            int* off_hand = off_tok ? &g_offs.ring_hand[(size_t) off_pi] : nullptr;
             for (int i = 0; i < S; ++i) {
                 const int e = top[i];
                 if (W.seen_stamp[e] == stp) {   // a second token of this call on an expert missing in it
                     late[i] = W.seen_late[e];
+                    if (off_tok) {   // (the pointer the first one took: the same bytes, read twice)
+                        where[i] = nullptr, slot_of[i] = -1, off_slot[i] = -1;
+                        if (late[i] != 2)
+                            for (int j = 0; j < i; ++j)
+                                if (top[j] == e && late[j] == late[i]) {
+                                    where[i] = where[j], off_slot[i] = off_slot[j];
+                                    break;
+                                }
+                        continue;
+                    }
                     where[i] = EC.has(l, e) ? EC.get(Ly, l, e, tick, cst, nullptr, false, false)
                                             : (g_lend.on ? g_lend.ptr[(size_t) l * c.E + e] : nullptr);
                     slot_of[i] = where[i] && EC.has(l, e) ? EC.last_handle : -1;
                     continue;
                 }
                 if (EC.has(l, e)) {
+                    if (off_tok) {   // (the tier's slot read where it stands: no EC.get, nothing to evict)
+                        const auto& P = EC.pools[(size_t) EC.layer_pool[l]];
+                        where[i] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                        slot_of[i] = -1;
+                        ++EC.hits;
+                        continue;
+                    }
                     where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
                     slot_of[i] = EC.last_handle;
                     if (EC.slot_sseq(EC.last_handle) > g_seq_done) late[i] = 1;   // still arriving from a lazy copy
@@ -4905,7 +4934,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 // a miss: the CPU's or the link's, whichever is free first (IK2_CPU_FRAC: the share picked above)
                 if (cpu_lane && (g_cpu_frac > 0 ? cpu_first(e) : acc_cpu + g_t_cpu <= acc_up + g_t_up)) {
                     late[i] = 2, acc_cpu += g_t_cpu;
-                    if (g_cpu_lazy) {   // a slot for its blocks, copied in afterwards
+                    if (g_cpu_lazy && !off_tok) {   // a slot for its blocks, copied in afterwards
                         where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
                         slot_of[i] = EC.last_handle;
                         lazy[n_lazy++] = i;
@@ -4913,6 +4942,15 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                         ++EC.misses;
                         where[i] = nullptr, slot_of[i] = -1;
                     }
+                } else if (off_tok) {   // (the offload ring: copied on the visit's copy stream, freed below)
+                    const int r = *off_hand;
+                    *off_hand = (r + 1) % off_st->n;
+                    if (cst != g_s) CU(cudaStreamWaitEvent(cst, (*off_rf)[(size_t) r], 0));
+                    late[i] = 1, acc_up += g_t_up;
+                    where[i] = off_st->data + (size_t) r * off_st->sb;
+                    slot_of[i] = -1, off_slot[i] = r;
+                    ++EC.misses;
+                    urgent[n_urgent++] = i;
                 } else {
                     late[i] = 1, acc_up += g_t_up;
                     where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
@@ -5118,6 +5156,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 CU(cudaMemcpyAsync(W.y32 + (size_t) (nh + nw) * C, yh, (size_t) n_jobs * C * 4, cudaMemcpyHostToDevice,
                                    g_s));
             }
+            if (off_tok)   // (the visit's launches have the ring's slots: the next visit may reuse them)
+                for (int i = 0; i < S; ++i)
+                    if (late[i] == 1 && off_slot[i] >= 0) CU(cudaEventRecord((*off_rf)[(size_t) off_slot[i]], g_s));
             if (g_fuse && T == 1 && !g_rec) {
                 // (IK2_FUSE: the combine, the short conv, the stream and the residual in one launch - the fusion the
                 //  resident path has always taken (moe_combine_conv); the kernels' own test has the two to the bit.
