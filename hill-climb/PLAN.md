@@ -1321,3 +1321,207 @@ Gate arithmetic for this box, recorded because it constrains every future Window
 - **HEADQ and EXPB deliberately left OFF here**: HEADQ is flat, EXPB buys +0.8 pct shallow / nothing deep for a numeric change â€” not worth relabelling this box's answers.
 - Windows tree `ik2-tuned` @ `c90ead2a` (+ this record), commits unpushed; labport/ scratch dir untracked (`deep20600.txt` is an id list that the SERVER tokenizes as text => 54,274-token prompts, not 20.6k).
 
+### Deep decode after the whole decode campaign, and the two recon sweeps (2026-11-29, lab + records)
+
+- **Post-Step-B 100K served measurement** (live lab config, EXPA+EXPB+HEADQ+AT2S+SCFP16+SC_MB 512+PVSK 4, 98,656-token prompt, max_tokens 160, temp 0): `done: 160 tokens in 428 s (14.2 tok/s)`, prefill to ~417 s (~237 tok/s), so decode ~69 ms/token. finish `length`, content None (all 160 tokens reasoning). Deep-decode chain: 170.5 ms/token (no A2S) -> 83.9 (A2S) -> ~69 (A2S+EXPA+HEADQ+EXPB) = -59 pct since the sprint start, -18 pct vs the pre-campaign figure.
+- Estimated 69 ms split (from measured kernel shares): attention ~31, experts ~17, head ~4.4, dense ~10, gaps 3.7. Attention is again the largest term; prefill (419 s / 241 tok/s at 100K) is the largest single cost on the box.
+- **Upstream recon** (fork base is `f9a053dc` = v1.1.73, so 288 upstream commits / 10 releases untaken; the "47dd8342 upstream base" I had assumed was wrong â€” that is our own commit): `IK2_TIER_ORDER=layers` (`863e9b56`, 8 GB 24.1->37.0 tok/s @32K, host-side, same answers, prompts 6-10 pct slower); PR #1208 Quest sparse attention (8 GB 3070: 128K 4.5->34.67 tok/s, bit-exact dense, auto-bypass <4K); `b7b0675b` #1262 one-line offload fix (`ik2_main.cu:5324`, <=8-token turns); `dbcd9a9b` #1240 hy4::Lane CPU lane rewrite; `e2e006ff` warns a first start on a small card can borrow VRAM from the experts for the whole session. Porting caveat: upstream refuses `major < 7` (:6437) and `arch_class()` floors CC at 70 (:7386), so ported code lands in the "Volta" branch on sm_61.
+- **Wider-field recon** (llama.cpp/ik_llama/Strata/PolyStrata rows): our prefill dense products use `cublasGemmEx(fp16 in, fp32 compute)` = the config Strata measured at 4.3 TFLOPS on a P40, where `cublasSgemm` on fp32 copies gives 8.4-9.8 TFLOPS (7k-token qkv 85->45 ms); 1-column warp count (#25479 Q4_K_M +10.4 pct, P40 Q3_K_M +7.9 pct); `LDG.E.CI.U8` SASS count as a diagnostic (ik_llama #2509 1,530->90 byte loads was the whole win); attention NC cells + butterfly reduce (prompt +12 pct, decode -1.3 pct on their card); dp4a int8 prefill (1080 Ti +16-19 pct pp; key point: 6.85 TFLOPS is the FFMA ceiling, not the int8 one). Rejected with reasons: STRATA_KV_INT8 dp4a attention (we are at 7.5 pct of ALU), expert tiles (+1.8 pct on 2080 Ti, 0 on 2070 8 GB), kernel row tables (need a PCIe copy line we do not have), llama.cpp graph gate (we already run graphs), ExLlama/vLLM/SGLang/MLC (need CC >= 7.5/8.0). Note `C:\LLM models\PolyStrata-main` is gone; `C:\LLM models\strata-fork` is the reference tree on disk.
+- Commissioned after these (user choice): items 1-3 as a bundle â€” the #1262 one-liner, the fp32-SGEMM measurement-first job (microbench GemmEx vs Sgemm at M 56/112/512/2048, implement behind `IK2_GEMM32` only if >= 1.5x), and the 1-column warp-count sweep behind `IK2_GEMVW=2`. Tier ordering (item 4) held back deliberately.
+### Items 1-3 from the recon shortlist (2026-11-29, lab, branch lab-a2)
+
+- **Item 1 â€” #1262 backport SHIPPED (`de595c3f`)**: `if (g_mv && S <= 64)` -> `if (g_mv && S <= 64 && !g_off)` at `src/ik2/ik2_main.cu:4814` (line numbers differ from upstream). Upstream text: with experts partly in RAM, a turn adding <=8 tokens took the resident 8-token path and crashed on Windows / produced wrong tokens on Linux.
+  - Not a no-op on this box: `g_off` is set at load whenever the tier holds weights (13.6 GB model, 8 GB card => always), so CLI identity moved from `1c874e32e7023ab4` / NLL 2.754963 / PPL 15.720465 to **`9135df9e3bcec9bc` / NLL 2.767455 / PPL 15.918076** (stable, twice per binary). Greedy 40 @65 unchanged `de1aa7dbdeb2be5a`. The 512-token PROMPT arm is unchanged (2.757829 / 15.765575 both).
+  - No CLI repro of the crash/wrong-token at <=8 tokens: offload-active 512-token prompt + `--gen 8` gives identical tokens `586a6fc705` on both binaries. The fix is hazard removal on a path every decode step takes here, not a measurable rescue.
+  - `ik2_kernels_test` all passed; build clean.
+- **Item 2 â€” fp16 GemmEx vs fp32 SGEMM: NO SHIP** (standalone `gemmbench`, sm_61, CUBLAS_COMPUTE_32F, engine shapes). At the live `--chunk 4096` the dominant call site is M=4096: qkv 5120x2304 GemmEx 25.405 ms (3.80 TF) vs SGEMM 17.375 (5.56 TF) = **1.42x including the fp16->fp32 conversion (1.48x without)**; wo 1.11x; gate 0.92x; router 0.67x; at M=56/112 the fp32 path is 0.69x (conversion dominates) and the router at M=56 is 2x FASTER in fp16 (16 us, irrelevant). Under the 1.5x bar plus a +118 MiB fp32 weight copy and a 48 MiB fp32 X copy => stopped, no `IK2_GEMM32`.
+- **Item 3 â€” 2-warp GEMV (`IK2_GEMVW=2`): NO SHIP, reverted.** Implemented (`mv_q8p_kernel<2>` and `mv_blocks_q5k_head_kernel<2,2>` at 64 threads, default off = old launch verbatim), bit-identical (payload and greedy both unchanged), but 6 rotated shallow rounds OFF 36.27-36.32 s vs ON 36.27-36.32 s and 40k `--gen 128` 20.45 vs 20.44-20.45 s => pure noise, sign flips both ways. Reverted, rebuilt, tests all passed, `grep -c IK2_GEMVW` = 0.
+- **GATE RECIPE CORRECTION (bank)**: the canonical identity payload `1c874e32e7023ab4` / NLL 2.754963 comes from **`/tmp/ids-512.txt` (md5 `117984b698518172f3c0edcc50d8a8e8`)**, NOT from `hill-climb/prefill-tokens-512.txt` (md5 `e7cf1b7c...`), which on the pre-fix binary yields `1ede3cf5...` / NLL 2.853193. Both files were run on both binaries. Future gates must use ids-512 and state the md5.
+- **New lab identity reference (HEAD `de595c3f`)**: payload `9135df9e3bcec9bc`, NLL 2.767455, PPL 15.918076; greedy 40 @65 `de1aa7dbdeb2be5a`.
+- Lab server downtime 10:30:34 -> 11:27:22 (56.8 min) across the three jobs; server restored on the live config (md5 `f98551e47868d54661599b4345d088bf` unchanged, no new gate keys), `/v1/models` 200, GPU 7,895 / 8,192 MiB.
+- State: `lab-a2` @ `de595c3f` (one commit ahead of `origin/ik2-tuned` = `4e362e79`), tree clean, nothing pushed.
+### #1262 on this box: the guard cost 2.28x, fixed by keeping the CPU lane (`83975c66`), and tier order is a 27 pct regression (`43609d59`) (2026-11-29, lab, branch lab-a2)
+
+**My error, recorded:** I ordered the `b7b0675b` backport (`de595c3f`) without its premise â€” upstream pairs the offload token path with lane parity, which this model refuses ("an expert format the exact lane does not have"). On a mode-A box (lane parity off, `IK2_CPU_FRAC` split on) the guard silently removed the CPU split from every <=64-token turn.
+- Before/after on the same env (live config, GPU exclusive, `--chunk 4096`): shallow `/tmp/prompt65.txt --gen 256` **23.29/23.33 -> 10.20-10.25 tok/s** (median 10.23); 40k `--gen 128` **55.91 -> 110.94/111.10 ms/token**; lane lines went from `0.50 of the misses`, 5,394 experts on CPU to `0.00 of the misses`, 0 experts on CPU. Canonical identity moved `1c874e32`/2.754963 -> `9135df9e`/2.767455.
+
+**Fix (c) â€” commit `83975c66` "the token path keeps its CPU lane beside the offload tier (#1262, #1263)":** the token path runs again under `g_off` but takes **no ExpertCache slot** â€” tier hits are read where they stand (`P.data + s*slot_bytes`, no `EC.get`), link misses are staged in the offload path's own ring with its own events/sizes, CPU misses are the untouched `IK2_CPU_FRAC` machinery; a visit with more misses than ring slots gives the overflow to the lane. The #1262 eviction hazard is avoided by construction (nothing is evicted), so the guard stays.
+| gate | result |
+|---|---|
+| build / kernels test | clean / all passed |
+| shallow, 6 rotated rounds | **21.40 tok/s median** (46.75 ms) |
+| 40k `--gen 128`, 2 runs | **60.08 / 60.08 ms/token** |
+| lane proof | `CPU lane: 7 threads, 12816-13484 experts computed on the CPU`, `cpu lane split: 0.50 of the misses`, 1.9-2.3 experts a visit, queue 0.49 ms |
+| identity x2 / greedy x2 | **1c874e32e7023ab4 / 2.754963 / 15.720465**, `de1aa7dbdeb2be5a` |
+- **Remaining 8 pct vs pre-#1262** (21.40 vs 23.29): the old path called `EC.get` on every link miss, so a fetched expert took a tier slot (86,897 hits / 10,475 misses a shallow run); the safe path may not evict, so a fetched expert survives only in the KV-lend area and is fetched again (2.1 experts a visit on the lane, ~13,000 a run). Closing it needs a promoted-expert path that only evicts slots with no copy in flight â€” not attempted.
+
+**Tier order â€” commit `43609d59` "IK2_TIER_ORDER=layers", default OFF, ships OFF:** faithful port of upstream `863e9b56` minus its auto-selection, arch/CC floors and lane estimate â€” new `src/ik2/ik2_tier.hpp` (92 lines: `layer_order`/`ranks`/`size_pools`), `ExpertCache::init(..., const std::vector<int>* order)`, keyed `(rank, pool)` sizing, warm fill and KV lending by rank, composition line.
+| arm | shallow median | 40k x2 | 100K prefill + 32 |
+|---|---|---|---|
+| OFF | 21.44 tok/s | 60.24 / 60.16 ms | 415.3 s prompt, 76.1 ms decode |
+| ON | **15.59 (-27 pct)** | 81.10 / 81.10 ms | 420.0 s (+1.1 pct), 101.6 ms |
+- Why: the live tier is 301 slots = 1.2 GiB against 11.4 GiB of experts (10 pct), so whole layers buys "2 of 24 layers whole, **17.7 pct** of the profile's picks" where picks-a-byte keeps the hottest experts; the lane then takes 3.84 experts a visit and its queue doubles (0.49 -> 1.06 ms). This box is mode A, and upstream keeps picks-a-byte on mode A for exactly this reason. **Upstream's 8 GB 24.1->37.0 does not transfer.**
+- ON quality: with CPU_FRAC=0 it is bit-identical to OFF (no lane, so residency cannot move a value); with the lane live NLL 2.996846 -> 2.975526, **132/511 top-1 flips (25.8 pct)**, mean |dlp| 0.490.
+- Unset/`picks` proven byte-identical: identity `1c874e32` x2, greedy `de1aa7db`, kernels all passed.
+
+**SIDE FINDING worth its own decision:** on the canonical 512-token score, the live `IK2_CPU_FRAC=0.5` costs **NLL 2.754963 -> 2.996846 (+0.242)** independent of this port. The lane is a real quality trade that has never been priced on a decode-true score at this size; the older four-corners speed test had 0.5 and 0.0 within 0.3 pct of each other, so the lane's speed value at the current binary needs re-measuring before the fraction is kept.
+
+- **Deviation:** the first tier measurement pass silently ran the (c) binary â€” `cp -p` kept an old mtime so cmake skipped `ik2_main.cu`; caught with `strings` (0 hits for the new line), rebuilt, all tier numbers re-measured (2 hits).
+- State: `lab-a2` @ `43609d59`, tree clean, config md5 `f98551e47868d54661599b4345d088bf` unchanged (no `IK2_TIER_ORDER` key), server UP on 8095, `/v1/models` 200, GPU 7,897 MiB. Downtime 110 min. Nothing pushed.
+### CPU_FRAC re-priced on the lab: the lane is cheap (+0.044), the router knobs are not (+0.192) (2026-11-29, lab, branch lab-a2 @ 43609d59)
+
+**This corrects my own side finding from the #1262 round** ("live CPU_FRAC=0.5 costs +0.242 NLL"). That number was a cross-env comparison: 2.754963 is the canonical recipe (bias 0, tail 0, gates unset), 2.996846 was the live env (bias 0.15, tail 4). Same binary, same payload, only the env changing:
+
+| env (all f=0, no lane) | NLL |
+|---|---|
+| canonical recipe (bias 0, tail 0, gates unset) | 2.754963 |
+| live gates, `CACHE_BIAS=0 TAIL_SKIP=0` | 2.762384 (+0.0074) |
+| live gates, live `CACHE_BIAS=0.15 TAIL_SKIP=4` | **2.954146 (+0.1918)** |
+
+So the **router knobs cost +0.192 by themselves**; the lane on top of them costs +0.044, and with the knobs at 0 the lane is **-0.008** (free).
+
+**The re-price (live config env verbatim, `IK2_CPU_FRAC` the only variable, `--chunk 4096`):**
+| f | shallow median (6 rotated rounds) | 40k ms/token (2 runs) | NLL | top-1 flips vs f=0 |
+|---|---|---|---|---|
+| 0 | 17.30 tok/s (57.80 ms) | 72.68 / 72.68 | 2.954146 (x2 identical) | â€” |
+| 0.25 | 19.80 (50.51) | not run | 2.984165 / 2.984371 | 56/511 = 11.0% |
+| 0.5 | 21.445 (46.63) | 60.24 / 60.08 | 2.998 +/- 0.017 (6 runs) | 10.4-14.5% |
+| 1.0 | 21.555 (46.39) | not run | 3.017128 (x2 identical) | 65/511 = 12.7% |
+- Lane speed value: **+14.4% (0.25), +24.0% (0.5), +24.6% (1.0)** over f=0; 40k latency -17.2%. **1.0 vs 0.5 is +0.5% = inside noise** (1.3% bar) while costing the most NLL.
+- Lane lines: 0.25 -> 7,838 experts on CPU, 1.06 a visit, queue 0.33 ms; 0.5 -> 13,001, 2.49 a visit, queue 0.59 ms; 1.0 -> 23,637, 5.25 a visit, queue 1.11 ms. Cache hits/misses barely move (f=0 74,933/20,843 vs f=0.5 74,068-75,047/20,904-21,536). Prompts identical across arms (130.1-130.4 s).
+- **Stability**: f=0, 0.25 and 1.0 repeat identically; **f=0.5 does not** (6 runs: 2.988402, 3.015211, 3.013541, 2.974181, 3.010434, 2.987844; mean 2.998, sd 0.017, range 0.041; flips 10.4-14.5%). Cause: the split's adaptive share (`g_cpu_share`) tracks measured queue times, so which experts land on the lane differs per run. Known caveat, now quantified.
+- **Decision (recommendation, config untouched): keep `IK2_CPU_FRAC=0.5`** â€” +24% shallow and -17% 40k for +0.044 NLL (+1.5% relative). 0.25 is the cheaper stop (+14.4% for +0.030) if quality matters more; 1.0 adds nothing.
+- **The open question this creates**: `IK2_CACHE_BIAS=0.15` + `IK2_TAIL_SKIP=4` cost +0.192 NLL on the lab's canonical score â€” far more than the +0.028/+0.053 that justified them on Windows â€” and their speed value at the current binary (post-(c), where residency is a worse proxy because fetched experts cannot be promoted) has never been measured. Own re-price required before either stays default.
+- State: no code, no commit, tree clean at `43609d59`; config md5 `f98551e47868d54661599b4345d088bf` untouched; server UP, `/v1/models` 200, engine pid 1537635. Downtime ~43 min.
+### Expert promotion: +4.3 pct shallow / -4.7 pct at 40k, measured and reverted on a bar of mine (2026-11-29, lab, branch lab-a2 @ 43609d59)
+
+- Attempt: `IK2_PROMOTE` lets a link miss take a tier slot when that slot's copy has completed and nothing is in flight (`promote_slot()` picks LRU with `used < tick`, `sseq <= g_seq_done`, `owner >= 0`; hits mark `used = tick`; `g_offs.tick = 0` invalidates `tab_blob` on a landing). 51 insertions / 2 deletions, one file. Patch kept off-tree at `/tmp/promote-patch.diff` and `/tmp/ik2_main.promote.cu`. Reverted (no commit) because it measured 22.38 tok/s against a 22.5 bar *I* set â€” the bar, not the result, is what failed.
+- Speed (live config env, `--chunk 4096`): UNSET **21.46** median shallow (46.61 ms; per-run 21.35-21.50) and 60.08/60.16 ms at 40k; SET **22.38** (44.69 ms; 22.35-22.66) and **57.32/57.24 ms**. => **+4.3 pct shallow, -4.7 pct at 40k**, repeatable, baseline reproduced (21.46 vs 21.40 recorded, 60.08 vs 60.08).
+- Mechanism proven: misses nearly halved (20,849 -> 11,055) and the lane's load halved (12,799 -> 7,529 experts a run, 2.76 -> 1.29 a visit, queue 0.77 -> 0.39 ms) â€” the same work #1262's old `EC.get` path was doing.
+- Remaining 4 pct vs pre-#1262 (23.29 tok/s, 86.9k hits / 10.5k misses) is **victim policy**, not promotion: `EC.get` chose between the two-tier prob/main lists by frequency, plain LRU evicts a newly promoted expert sooner. Next attempt = reuse `alloc_slot`'s prob/main choice under the same "nothing in flight" test.
+- Identity: `1c874e32e7023ab4` / 2.754963 / 15.720465 in all four runs (two per gate state), greedy `de1aa7db` both â€” but see the caveat below, which is about coverage rather than doubt.
+- **Coverage caveat (stated by the fixer, kept):** under the canonical recipe (`IK2_CPU_FRAC=0`) a T=1 decode goes to `fast_token()`, which never enters the token path, so promotion cannot be exercised by the identity gate; the identical payload is "not reached", not "proven neutral". Promotion's own correctness evidence is the liveness + numerics of the live arms.
+- Liveness: 100K prefill gate SET `prompt: 99674 tokens in 415.54 s`, generation 13.39 tok/s, `no slot free` count 0, no CUDA error; six shallow rounds + 2x40k + 100K all clean.
+- Deviations: first build failed `expression must be a modifiable lvalue` at `:4978` (const ref while writing `used`), fixed pre-measurement; first kernels test hit `cudaMalloc out of memory` with the server still holding 7.8 GiB â€” gate-1 results are from GPU-free runs.
+- State: tree clean at `43609d59`, binary rebuilt with zero `IK2_PROMOTE` strings, kernels all passed, server UP on the live config (md5 `f98551e47868d54661599b4345d088bf`, no promote/tier keys), `/v1/models` 200, engine 1543086. Downtime ~38.5 min.
+### Expert promotion shipped and enabled: the victim policy was the last 4 pct (2026-11-29, lab, commit `af372706`)
+
+- **The rule replaced:** the previous attempt chose its victim by plain LRU and measured 22.38 tok/s / 57.3 ms. This one takes `alloc_slot`'s own decision â€” free list first, else the two-tier lists in `alloc_slot`'s order (prob while over cap or main empty, then main, then the other), from each list's front, first slot passing the safety test (`used < t` = nothing asked for it this tick; `sseq <= g_seq_done` = its copy landed; not lent out) â€” with ghost/freq bookkeeping mirroring `EC.get`. Diffstat 65 insertions / 2 deletions, one file.
+- **Speed (live config env, GPU exclusive, `--chunk 4096`, same window):**
+| arm | shallow, 6 rotated interleaved rounds | 40k x2 |
+|---|---|---|
+| unset baseline | 21.33-21.50, **median 21.395** (46.75 ms) | 60.24 / 60.08 ms |
+| plain-LRU victim (previous) | 22.38 | 57.32 / 57.24 ms |
+| **cache-policy victim (shipped)** | 22.91-23.12, **median 23.000** (43.47 ms) | **56.38 / 56.54 ms** |
+=> **+7.5 pct over unset, +2.8 pct over the LRU victim**; pre-#1262 was 23.29 / 55.91, so **1.2 pct of that gap remains**.
+- Cache/lane: unset 74,434 hits / 21,242 misses, lane 13,119 experts a run, 1.89 a visit, queue 0.46 ms; **set 85,886 / 11,231, lane 6,039 experts, 1.02 a visit, queue 0.29 ms** â€” hits/misses now match pre-#1262 (86,897 / 10,475) within 1 pct. Tier unchanged (301 of 3,072).
+- Identity: canonical recipe gives `1c874e32e7023ab4` / 2.754963 / 15.720465 and greedy `de1aa7dbdeb2be5a` in BOTH gate states, twice each â€” **but this is not proof of the promotion**: with `IK2_CPU_FRAC=0` a T=1 turn goes to `fast_token` and never reaches `promote_slot`. The evidence is the live arm's cache/lane movement plus liveness.
+- Liveness: 100K CLI prefill + 32 tokens gate SET â€” `prompt: 99674 tokens in 415.22 s`, 13.59 tok/s decode, `no slot free` 0, CUDA errors 0; `ik2_kernels_test` all passed both states (GPU free).
+- Commit `af372706` "ik2: a fetched expert takes an idle tier slot, victim chosen like the cache (IK2_PROMOTE)"; gate default OFF.
+- **Enabled:** backup `maya-inkling-2-mini-lab.json.bak-pre-promote`, one inserted line (`24a25`) after `IK2_CPU_FRAC`, 19 env keys, config md5 `f98551e47868d54661599b4345d088bf` -> **`31991d6ecbc87bfabdf613ac1363122b`**. Server pid 1547201 / engine 1547208, `/proc/<engine>/environ` shows `IK2_CPU_FRAC=0.5 IK2_PROMOTE=1`, `/v1/models` 200, served 24,027-token request `done: 8 tokens in 64 s (18.0 tok/s)`, no `no slot free`. Downtime ~34.5 min.
+- Deviation: the promotion banner does not appear in `server-relaunch.log` (server.py consumes engine stdout and logs its own lines) â€” enablement is proven by the process env and the measured cache/lane behaviour, not the banner.
+### Router knobs re-priced: +25.5 pct for +0.059 NLL â€” the +0.192 is obsolete (2026-11-29, lab, branch lab-a2 @ af372706)
+
+**This supersedes the price quoted in the CPU_FRAC round.** That +0.192 was measured at `43609d59`, before expert promotion existed. With `IK2_PROMOTE=1` live, misses fall from ~37k to ~11k a run, the tier churns, and the bias's resident-reward stops being sticky â€” so both the baseline and the knob arm move.
+
+Fixed for every arm: `IK2_CPU_FRAC=0.5`, `IK2_PROMOTE=1`, `--chunk 4096`. Only bias/tail vary.
+| arm | bias, tail | shallow median (6 rotated rounds) | 40k ms/token | NLL (runs) | mean +/- spread | flips vs A |
+|---|---|---|---|---|---|---|
+| A | 0, 0 | **18.340** (54.51 ms) | 75.91 / 75.91 | 2.807806, 2.788021 | 2.7979 +/- 0.0198 | 0 / 63 |
+| **B (live)** | 0.15, 4 | **23.015** (43.45 ms) | **56.54 / 56.30** | 2.856044, 2.848611, 2.866443 | 2.8570 +/- 0.0178 | 108, 117, 122 |
+| C | 0.15, 0 | 20.695 (48.31 ms) | â€” | 2.826656, 2.802974, 2.799079 | 2.8096 +/- 0.0276 | 94, 107, 108 |
+| D | 0, 4 | 21.505 (46.49 ms) | â€” | 2.854522, 2.817339, 2.861414 | 2.8444 +/- 0.0441 | 111, 120, 114 |
+| E | 0.10, 0 | 19.915 (50.20 ms) | â€” | 2.770900 (1 run) | 2.7709 | 89 |
+- **Speed:** B over A = **+25.5 pct shallow, -25.7 pct at 40k**. Decomposed: bias alone (C) +12.8 pct, tail alone (D) +17.3 pct â€” near-multiplicative, both needed for the full gain.
+- **Cost:** B - A = **+0.0591 NLL**. Bias alone **+0.0117** (inside the arm's own +/-0.028 spread = free); tail alone **+0.0465** (above noise, ~4/5 of the pair's cost).
+- **Ratio vs the CPU lane** (+24 pct for +0.044 = ~5.5 pts per 0.01 NLL): the pair is ~4.3 pts per 0.01, tail alone ~3.8. Same league, not 4-6x worse. **Keep both knobs; config unchanged.**
+- Cache/lane: A 60,843 hits / 37,077 misses, lane 21,409 experts, 3.07 a visit, queue 0.65 ms; B 85,949 / 11,219, lane 5,919 experts, 1.01 a visit, queue 0.30 ms. (B runs below its 0.50 cap at 0.37 because promotion leaves it less to do.)
+- **Reproducibility floor (important):** even A is not reproducible now â€” its two runs differ by **63/511 top-1 positions (12.3 pct)** and 0.0198 NLL, because promotion plus the adaptive CPU split make residency vary. So flip counts must be read against a 12 pct floor: B's 22-24 pct is ~2x, C/D's 19-21 pct ~1.6x. The NLL means carry the verdict.
+- State: no code, no config, tree clean at `af372706`, config md5 `31991d6ecbc87bfabdf613ac1363122b` unchanged, server UP on 8095 pid 1552587 / engine 1552596 with `IK2_PROMOTE=1`, `/v1/models` 200. Downtime ~39.4 min.
+- **100K served verification after promotion (2026-11-29)**: `/tmp/p100_on.txt` (381,945 chars) -> `prompt_tokens 99,722`, `cached_tokens 0`, HTTP 200 wall **438.1 s**; log `reading the prompt: 99,722 tokens, 419 s so far` then `done: 256 tokens in 438 s (14.0 tok/s) (length, cancel=False)`. Prefill **~419 s = 238 tok/s** (unchanged by promotion, as designed), decode **~19 s / 256 = ~74 ms/token** (13.5 tok/s), `no slot free` 0, no CUDA error, no restart. `finish: length` and `CONTENT >>><<<`: all 256 tokens went to the reasoning trace (1,086 chars), so the `HARBOUR-CHECK` identifier was NOT surfaced - the deep trace does not conclude inside 256 tokens. Timing is the enablement proof; surfacing the identifier needs max_tokens ~512-1024 or a per-request low reasoning effort.
+### Generic expert paths + Q5_K head: a byte-load audit that found no byte storm (2026-11-29, lab, read-only)
+
+Read-only audit (`cuobjdump -sass/-res-usage` on `build/maya-ik2`, source counting, GGUF header, `/tmp/expa-probe.txt`). No build, no commit, no restart; server stayed up (config md5 `31991d6e...`).
+
+**Verdict: the ik_llama #2509 load-widening lever does NOT apply here.** In the K/i-quant group the weight bytes already arrive as `LDG.U32`/`.U16`; `U8` loads are 1.6-2.3 pct of the stream. Those kernels are **int->float conversion bound**: one `I2F` plus one `FFMA` per weight, **3.5-4.0 instructions per weight**, because sm_61 has no DP4A and no int8 tensor cores.
+
+Per-format (one 32-value sub-block per lane): IQ3_XXS 3.5 instr/weight (111/block), IQ2_S 3.6, IQ2_XS 3.6, IQ3_S 3.7, Q3_K 4.0, IQ4_NL 4.0, NVFP4 reference ~1.9. Load instructions per 256-value block: IQ3_XXS 88, IQ3_S 112, IQ2_S 76, IQ2_XS 88, Q3_K 152 (all U32), IQ4_NL 48, Q5_K head 37 — versus 1,530 in the ik_llama case.
+
+Occupancy: `experts_gate_up_swiglu_kernel<4,2>` REG 127 / 16 B stack / 4 blocks (16 warps); **`experts_down_kernel<4,4>` REG 168 / 3 blocks (12 warps) — register-limited**; `experts_down_nvfp4b_kernel<4>` 72 / 0 / 4-7; head 62 / 0 / 4; `mv_q8p_kernel<4>` 27 / 16 blocks. The generic kernels are one inlined function with every format and 57 `ISETP` type compares; no line info, so per-format counts come from emitted source (±1-2 instructions).
+
+**The decisive comparison:** IQ4_NL down and NVFP4 down have identical bytes/weight (0.5625) and identical shape, yet **227.9 us vs 54.3 us per call = 4.2x slower per byte**; generic gate/up 237.4 us vs 100.6 us at FEWER bytes/weight (2.4x). Generic formats = 40 pct of gate/up bytes and 16.7 pct of down bytes (~40 pct of expert traffic), and are estimated at **~5.5-6 of the 7.4-8 ms expert time (~70 pct)** — an estimate from per-call averages, the layer split was not reconstructed.
+
+**Priced fixes:**
+| fix | now -> after | ms/token | days | bit-exact |
+|---|---|---|---|---|
+| Head Q5_K hoist+widen (qh/lo/scales read once, ql 4xU8 -> 1xU32) | 1.30 -> ~1.22 instr/weight, 52 -> ~20 memory instr (26 of 36 byte loads are re-loads of the same 16 B) | **0.3-1.0** (76 GB/s of ~224 peak; MLP-bound) | 2-3 | **yes** |
+| IQ4_NL down fp16-pair arithmetic (kill 1 I2F/weight) | 4.0 -> ~1.8 | **1.0-1.3** (227.9 -> ~70 us x ~8 visits) | 5-8 | no |
+| `experts_down_kernel` REG 168 -> <=160 for a 4th block/SM | 4.0 -> 4.0, +33 pct warps | 0.2-0.5 | 0.5-1 | yes |
+| IQ3_XXS grid/sign rewrite | 3.5 -> ~2.8 | ~0.4-0.6 | 7-10 | no |
+| Load widening IQ2_S/IQ2_XS/IQ3_S/Q3_K | 3.6-4.0 -> 3.3-3.7 | 0.2-0.4 combined | 3-4 | yes |
+
+**Leave alone:** NVFP4 (fixed), IQ3_S / IQ2_S / IQ2_XS / Q3_K (small shares, every instruction is an I2F no load change removes).
+
+Records: this section; ledger row `lab-generic-paths-sass`.
+### Windows "slow decode / prompt stuck" (2026-11-29): four mechanisms tested, none reproduces it single-engine
+
+User report: prompt processing hangs, cancelled and retried 3x, then decode at 0.3-2.6 tok/s.
+| test | result |
+|---|---|
+| two engines (second on 8096 while the first held the card) | first engine RSS 14,036 -> 9,839 MB, decode **36.4 -> 4.58 tok/s**; second 19.05. Reproduces the symptom but the owner states only one engine was running |
+| working set trimmed to 1 MB (`SetProcessWorkingSetSize(-1,-1)`) | **36.3 tok/s** — weights live in the OS standby cache, not the process; RSS regrew only to 555 MB |
+| 12 GB ballast to evict standby cache | only 0.8 GB of free RAM actually moved (Windows compressed the zero pages); decode 31.6-32.0 tok/s; **IO read 0 MB/s** |
+| fast restart (kill + relaunch in <1 s, VRAM still draining) | tier sized normally (7,792-7,836 MiB used, 189-233 free), 20.8 / 24.4 tok/s first call |
+
+Baseline single engine on this box: 23-38 tok/s on a small prompt, 3,142-token prompt 3.5 s (~800 tok/s prefill), 31,222-token prompt 39 s prefill + 29.6 tok/s decode, 0 MB/s disk reads while healthy.
+**Conclusion: with one healthy engine this box cannot be made to decode at 1-2 tok/s; the failing session's state is needed.** `serve/server.py:3407 _save_port` still silently bumps a second launch to 8096+ (the 8097-8100 launches in older logs), which is the known way to end up with two.
+Tool left on the box: `C:\LLM models\project-maya\why-slow.ps1` — prints engine count, 8095-8105 listeners, GPU memory/util/clocks, per-process GPU memory, free RAM, the engine's `IO Read Bytes/sec`, top RAM holders and the log tail, with a how-to-read block.
+### Windows served 24 tok/s vs 32-34: the `tools` block and a cold prefix cache (2026-11-29)
+
+- Everything server-side was eliminated first: no injected system prompt (bare "test" = **16 prompt tokens**, and the template only adds the model's own `Thinking effort level: 0.2` line); idle gaps (2/4/10 min) do not matter; temperature/top_p/max_tokens do not matter (matrix 29.8-32.6, steady 31.2-34.2); plain streaming/no-streaming identical; TTFT over 30 back-to-back requests 0.13-0.30 s median 0.132.
+- **What does reproduce it: a `tools` declaration.** Same prompt, one tool schema: TTFT **0.51-0.54 s** vs 0.06-0.09 s, wall 2.3-2.6 s, so the reported rate reads **24.1-26.8** while the steady generation rate stays **31.0-33.4**. That is the user's 24-25 exactly.
+- Mechanism, measured by alternating shapes and reading `usage`:
+  | call | tools | prompt_tokens | cached_tokens | TTFT |
+  |---|---|---|---|---|
+  | 1 | yes | 94 | 0 | 0.118 s |
+  | 2-3 | yes | 94 | **94** | 0.063-0.067 s |
+  | 4 | no | 16 | 0 | 0.269 s |
+  | 5 | yes | 94 | 0 | 0.509 s |
+  | 6-7 | yes | 94 | 94 | 0.066 s |
+  So the cost is **prefix re-prefill on a cache miss**, not the tool schema itself: a warm prefix gives 0.06 s, a changed shape gives 0.27-0.51 s. The tools block moves the prompt from 16 to 94 tokens and, whenever the prefix differs from the last one served, pays a full re-prefill plus per-request setup inside the first-token window.
+- Consequence for a harness: every turn that changes the system prompt or the tool set (cwd, clocks, file lists, session ids) is a cache miss, and its first token pays that cost; a turn that reuses the identical prefix pays 0.06 s. Reported rate = generated / wall, so the miss lands on the rate even though generation is unchanged.
+- Fixes offered (not implemented): (1) fire one tiny warm-up generation when the engine reports ready, so the first real request is never the cold one; (2) keep the harness prefix byte-stable across turns so CCACHE hits (log `cached_tokens` per request to confirm); (3) report decode rate over generated tokens, excluding TTFT, in the client's counter.
+- Artifacts: `%TEMP%\opencode\{shape-matrix.py, ep-matrix.py, tools-cache.py, ttft-tools.py, stall-trace.csv}`; `stall-watch.ps1` still running for the separate intermittent prompt stall.
+
+### Warm-up at ready, and the cache-miss line (2026-11-29, Windows `ik2-tuned` @ `4e362e79` + `3a9e6990`, live config md5 `c4a61e65` unchanged)
+
+Two approved changes, no engine change, no push:
+
+- **`warm_up()` in `serve/server.py`** (commit `3a9e6990`): one greedy generation of 8 tokens from `warm up`, rendered in the model's own template (thinking off), through the ordinary `StrataEngine.generate` GEN path on a daemon thread, its answer discarded. It takes the FIFO place **before the listen socket can be asked for anything** (acquired in `main()` right after `serve()`), gives it back in a `finally`, and is capped at 60 s (`cancel` set, the engine's STOP follows). Any exception is printed as `warm-up: skipped (...)` and nothing else happens. `MAYA_WARMUP=0` / `"warm_up": false` turns it off. The prefix cache is deliberately NOT warmed.
+- **Per-completion line** in `Service.run()` (so streaming and non-streaming both get it), additive to `thinking:` / `answering:` / `done:`: `[maya] prompt 87 tokens, 87 from cache; first token 0.005 s; 72 tokens in 2.1 s (33.8 tok/s)`.
+
+Measured on this box (PID/port verified, one engine, listener only 8095, `/v1/models` 200, config md5 unchanged):
+
+| start | warm-up line | first tool-bearing request (get_time schema, 85-token prompt, max 72) |
+|---|---|---|
+| `MAYA_WARMUP=0` (baseline) | - | TTFT **0.738 s**, 32.1 tok/s |
+| warm-up ON, run 1 | `warm-up: 0.6 s (cold kernels captured), 8 tokens, first after 0.39 s` | TTFT **0.554 s**, 28.9 tok/s |
+| warm-up ON, run 2 | `warm-up: 0.7 s (cold kernels captured), 8 tokens, first after 0.44 s` | TTFT **0.528 s**, 30.0 tok/s |
+
+- The warm-up's own first token costs 0.39-0.44 s: that IS the cold path (graph capture + kernel load), and it is now paid before READY rather than by the owner's first request. Net: first-request TTFT 0.738 -> 0.53 s (~0.21 s removed), reproducible twice.
+- **Deviation from the brief's acceptance number: TTFT is not under 0.2 s, and cannot be for a cache-missing prompt of this size.** A fresh 85-96-token prompt costs ~0.4 s of prefill by itself on this box: three different 96-token prompts on a warm server gave 0.437 / 0.426 / 0.406 s, and a 19-token prompt 0.252 s. Only a prefix-cache **hit** is that fast (0.004-0.005 s measured). Reaching <0.2 s on the first request would need either the client's own prefix warmed (explicitly refused) or a prefill much faster than the config's 0.5 CPU lane allows.
+- Three consecutive tool-bearing requests (same body, one schema), all with the new line, one hit: `87 tokens, 15 from cache; first token 0.390 s; 72 tokens in 2.3 s (31.8)` / `87 tokens, 87 from cache; first token 0.005 s; 72 tokens in 2.2 s (32.7)` / `87 tokens, 87 from cache; first token 0.004 s; 72 tokens in 2.1 s (33.8)`. A `stream: true` request logged the same line.
+- **Snapshot ring:** the engine's CCACHE ring is `std::vector<Snap> snaps(8)` with round-robin `snap_next` (`src/ik2/ik2_main.cu:7434`, `:7875`) and a snapshot is taken by every finished request whose prompt was not fully cached. So the warm-up **does occupy exactly one of the 8 snapshots**, and at a fresh start it evicts nothing (the ring is empty); it is replaced within the next 7 snapshots. Its ids are the 5-token `warm up` prompt, so it can never satisfy a client prefix - stated plainly rather than glossed.
+- One unreproduced oddity: the 3rd of an earlier probe batch ran 8.2 s (6.8 tok/s) once, while `stall-watch.ps1` was taking a capture; not seen again in 10 further requests.
+- Artifacts: `%TEMP%\opencode\{restart-warmup.ps1, ab-first.ps1, probe-warmup.ps1, probe-miss.ps1, probe-final.ps1}`.### AT4 ships at last: the full layers' decode attention, a lane a key (`33299b2c`, enabled) (2026-11-29, lab, branch lab-a2)
+
+The unstaged AT4 kernel measured -11.1 pct off the eight full-attention visits back on `0b2ee38` but was never shipped (the shared-memory retry that followed was 9.7 pct WORSE, and attention was closed on that). Re-applied by hand onto `af372706` and gated on its own merits this time.
+
+- Commit `33299b2c` "ik2: the full layers' decode attention, a lane a key (IK2_AT4)": `src/ik2/ik2_kernels.cu` +170 (`attn_split_at4_kernel<KVT,R>` â€” phase A lane-per-key with one cross-lane max/sum per 32-key block, phase B lane-owns-dims with 3 heads per V read), `src/ik2/ik2_main.cu` +2 (banner), `tests/ik2_kernels_test.cu` +83 (5 cases: 2500 f16/fp8, 5000 f16/fp8, ring). Dispatch verbatim `IK2_AT4=1 && !kv4 && !kv4k && H%Hkv==0 && R<=4 && d_rel<=32 && window==(1<<30) && nk>=1024`; kernel body byte-identical to the `0b2ee38` version (patch context only). Gate default OFF, ships ON in the lab config.
+- Tests both states: `ik2_kernels_test` all passed; every at4 case `worst 0.01 of the tolerance` (f16 and fp8, ring included).
+- Identity with the gate unset: `1c874e32e7023ab4` / 2.754963 / 15.720465 twice, greedy `de1aa7dbdeb2be5a`. **Stated plainly: this gate cannot see AT4** (512 tokens means nk <= 511, under the kernel's `nk >= 1024`) â€” it is a wiring check on the rest of the binary.
+- Numeric where the kernel runs, `--score @/tmp/ids-4200.txt --chunk 1` (positions 1024-4198), 2 runs an arm: OFF 2.288701 / 2.288322 (mean 2.28851), ON 2.280395 / 2.293822 (mean 2.28711) => **-0.0014 NLL** (bar <= +0.02). Flips are the floor, not a signal: OFF against its own rerun flips 14.3 pct with mean|dlp| 0.289, ON the same band. Supplement `--chunk 4096` is **bit-identical both arms** (1.147334) â€” a prefill run never enters a decode kernel, reported as the null it is.
+- Speed: shallow `prompt65 --gen 256`, 6 rotated rounds OFF median **23.000** vs ON 22.970 tok/s (-0.13 pct, kernel not reached at nk=65 â€” no-regression check); 40k `--gen 128`, 3 an arm interleaved OFF **56.46 / 56.38 / 56.54** (mean 56.46 ms/token) vs ON **55.12 / 55.04 / 55.43** (mean **55.20 ms/token**) = **-1.26 ms/token**, reproducing the old figure to the hundredth.
+- Enabled: backup `.bak-pre-at4`, one line `25a26 > "IK2_AT4": "1",` after `IK2_PROMOTE`; env 19 -> **20 keys**; config md5 `31991d6ecbc87bfabdf613ac1363122b` -> **`0873c013f52352246db2be68c1f67781`**. Server pid 1564951 / engine 1564965, `/proc` env `IK2_CPU_FRAC=0.5 IK2_PROMOTE=1 IK2_AT4=1 IK2_SC_MB=512`, `/v1/models` 200, chat 200, `no slot free` 0. Downtime 61.4 min.
+- Deviations: the numeric gate ran at `--chunk 1` rather than `--chunk 4096` (4096 provably never enters the kernel); one of six 40k ON streams differed (`1c15a89ca9` vs `e3830cb138`) â€” the promotion/adaptive-split non-determinism, five of six identical; the optional 100K pair was skipped because the 40k result settled the decision.
+- **Status change**: decode attention is no longer "closed at 11.1 pct unshipped" â€” the 11.1 pct is now IN, and the only attention work still closed is shared-memory staging (+9.7 pct worse) and the P-split increase (slower).
