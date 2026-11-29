@@ -27,6 +27,7 @@
 #include "ik2_lane.hpp"
 #include "ik2_watch.h"
 #include "ik2_off.cuh"
+#include "ik2_tier.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #ifdef STRATA_USE_HIP
@@ -1030,8 +1031,11 @@ struct ExpertCache {
         }
     }
 
+    // order (IK2_TIER_ORDER=layers, given): the experts' keys in the order the pools take them (ik2_tier.hpp's
+    // layer_order) instead of by picks a byte
     void init(const std::vector<Layer>& L, int dev, int n_layers_in, int E_in, size_t budget,
-              const std::vector<double>* value = nullptr, int floor_slots = 8) {
+              const std::vector<double>* value = nullptr, int floor_slots = 8,
+              const std::vector<int>* order = nullptr) {
         n_layers = n_layers_in;
         E = E_in;
         layer_pool.assign(n_layers, -1);
@@ -1128,7 +1132,17 @@ struct ExpertCache {
             pools[p].n_slots = std::clamp((int) std::floor(pools[p].n_w * lo), pmin[p], pmax[p]);
             used += (size_t) pools[p].n_slots * pools[p].slot_bytes;
         }
-        if (value && value->size() == (size_t) n_layers * E) {
+        if (value && value->size() == (size_t) n_layers * E && order && order->size() == (size_t) n_layers * E) {
+            // (IK2_TIER_ORDER=layers: the pools sized in the whole-layer order - each pool at its minimum, then every
+            //  expert in the order takes a slot of its pool while the budget holds one, so a whole layer's set is not
+            //  starved by the flat picks ordering)
+            std::vector<size_t> psb(pools.size());
+            std::vector<int> ns;
+            for (size_t p = 0; p < pools.size(); ++p) psb[p] = pools[p].slot_bytes;
+            const size_t left = ik2::tier::size_pools(*order, layer_pool, E, psb, pmin, pmax, budget, ns);
+            for (size_t p = 0; p < pools.size(); ++p) pools[p].n_slots = ns[p];
+            used = budget - left;
+        } else if (value && value->size() == (size_t) n_layers * E) {
             // (the offload path's tier: the pools sized by what their experts are worth a byte - a profile's picks
             //  over the slot's bytes, the most first - each pool at least its minimum, the prompt path's)
             std::vector<std::pair<double, int>> ord;   // (picks a byte, pool)
@@ -2304,6 +2318,9 @@ void PfStg::release() {
 }
 
 bool g_lane = false;   // IK2_LANE: the offload path's lane-parity mode (set at load)
+// IK2_TIER_ORDER=layers: each expert key's place in the whole-layer order the VRAM tier was filled in (empty: picks
+// a byte, v1.1.82's order) - the warm and the KV lending take it too (ik2_tier.hpp)
+std::vector<int> g_tier_rank;
 
 // A layer-major prefill pass of many tokens uses nearly every expert of a layer, so the ones not in VRAM can be
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
@@ -3338,9 +3355,12 @@ void lend_grow(Model& M, int end, int max_new = 0, size_t min_room = (size_t) 1 
         const double age = (double) (g_tok - g_decay_t[(size_t) key]);
         return g_decay_u[(size_t) key] * std::exp(-age / g_decay_h);
     };
-    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
-        return score(a) / M.L[a / c.E].slot_bytes > score(b) / M.L[b / c.E].slot_bytes;
-    });
+    if (g_tier_rank.size() == (size_t) c.n_layer * c.E)   // (IK2_TIER_ORDER=layers: the next in the tier's order first)
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+    else
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+            return score(a) / M.L[a / c.E].slot_bytes > score(b) / M.L[b / c.E].slot_bytes;
+        });
     const double t0 = now();
     int n = 0;
     for (int key : cand) {
@@ -7185,8 +7205,29 @@ int main(int argc, char** argv) {
                                                                     ? std::clamp(std::atoi(getenv("IK2_DRAFT_WIDTH")), 2, 8)
                                                                     : ik2::draft::kBlock) * c.K))
                                      : 8;
+    // IK2_TIER_ORDER=layers: the VRAM tier holds whole layers - the most layer visits a byte first (the looped
+    //  core's 6 .. 17), inside a layer by picks - instead of every expert by its picks a byte.  A visit whose laye
+    //  is whole goes straight through; one with a miss waits for the copy.  Only which experts sit in VRAM changes.
+    //  Unset / picks: v1.1.82's order, bit for bit.  The warm below and the lending take the same order.
+    std::vector<int> tier_order;
+    if (g_off_want && d == 0 && !off_value.empty()) {
+        const int want = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
+        if (want == 1) {
+            std::vector<size_t> sb((size_t) c.n_layer);
+            for (int l = 0; l < c.n_layer; ++l) sb[(size_t) l] = M.L[l].slot_bytes;
+            tier_order = ik2::tier::layer_order(g_layer_visits, sb, off_value, c.E);
+            g_tier_rank = ik2::tier::ranks(tier_order);
+            std::printf("vram tier: whole layers, the most layer visits a byte first, inside a layer by picks "
+                        "(IK2_TIER_ORDER=layers)\n");
+        } else if (want == 0) {
+            std::printf("vram tier: picks a byte (IK2_TIER_ORDER=picks, the default order)\n");
+        } else if (getenv("IK2_TIER_ORDER") && *getenv("IK2_TIER_ORDER")) {
+            std::printf("IK2_TIER_ORDER=%s: not an order (layers / picks), picks a byte\n", getenv("IK2_TIER_ORDER"));
+        }
+    }
     EC.stale_on = g_stale, EC.last_pos = g_layer_last;   // (IK2_STALE's visit positions)
-    EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, off_value.empty() ? nullptr : &off_value, df_floor);
+    EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, off_value.empty() ? nullptr : &off_value, df_floor,
+            tier_order.empty() ? nullptr : &tier_order);
     if (g_off_want && d == 0) g_lend.value = off_value;   // (IK2_KVLEND: what to lend, the profile's picks)
     if (g_off_want && d == 0 && g_decay) {   // (IK2_DECAY: the profile seeds the decayed counts, the picks fold in live)
         g_decay_u.assign((size_t) c.n_layer * c.E, 0.0);
@@ -7225,7 +7266,11 @@ int main(int argc, char** argv) {
                             if (!g_ep || ep_owner(l, e) == d) idx.push_back(l * c.E + e);
                 // the most picked first; the chosen ones then go in least picked first, so that the evictions that
                 // start from the oldest take the least picked
-                std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+                // (IK2_TIER_ORDER=layers: the tier's whole-layer order, as the pools were sized)
+                if (g_tier_rank.size() == (size_t) c.n_layer * c.E)
+                    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+                else
+                    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
                 const int k = std::min((int) idx.size(), EC.pools[p].n_active);
                 for (int i = k - 1; i >= 0; --i) {
                     const int l = idx[i] / c.E, e = idx[i] % c.E;
@@ -7399,6 +7444,22 @@ int main(int argc, char** argv) {
                     "memory through %zu staging pools (%.2f GiB); tokens take the resident path's launches%s\n",
                     n_tier, c.n_layer * c.E, EC.total_bytes() / 1073741824.0, g_offs.stage.size(), st_b / 1073741824.0,
                     g_graph ? ", a CUDA graph each" : "");
+        if (!g_tier_rank.empty()) {   // (IK2_TIER_ORDER=layers: what the whole-layer tier holds, and of the picks)
+            int whole = 0;
+            for (int l = 0; l < c.n_layer; ++l) {
+                int have = 0;
+                for (int e = 0; e < c.E; ++e) have += EC.loc[(size_t) l * c.E + e] >= 0;
+                whole += have == c.E;
+            }
+            double hit = 0, all = 0;
+            for (int i = 0; i < c.n_layer * c.E; ++i)
+                all += off_value[(size_t) i], hit += EC.loc[(size_t) i] >= 0 ? off_value[(size_t) i] : 0.0;
+            std::string core = c.n_pass > 1 ? " (looped layers " + std::to_string(c.core0) + " .. " +
+                                                 std::to_string(c.core1 - 1) + " first)" : "";
+            std::printf("vram tier: whole layers, the most layer visits a byte first%s, inside a layer by picks: "
+                        "%d of %d layers whole, %.1f%% of the profile's picks\n", core.c_str(), whole, c.n_layer,
+                        all > 0 ? 100.0 * hit / all : 0.0);
+        }
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
