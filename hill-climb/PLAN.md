@@ -1581,3 +1581,108 @@ All of a visit's launches cost **11 us** total (DROUTE `launches 0.011`); fusing
 
 **Push (deferred from the lab, done from the Windows clone):** the lab has no git credentials for the fork, so the transfer was bundled (`4e362e79..lab-a2`, 6 commits) and applied on Windows. The five commits before `d4bfe709` were authored/committed **`lab <lab@lab>`** in violation of the account rule; they were rebased with `--reset-author` (identity-only, `git diff` to the lab tip empty) and merged with the two Windows-only commits (`3a9e6990` warm-up, `1c8f8d72` records) into **`917a7c9f`**, pushed as `4e362e79..917a7c9f`, remote ref verified equal. History: `893219d4` #1262 guard, `75d22725` token path keeps its lane, `6d791c69` tier order (off), `467aa0f0` promotion, `c4c2fa19` AT4, `05c1f20e` DOWNREG.
 Caveat to keep: the fork tip now carries lab-only code (tier-order, promotion, AT4, DOWNREG) that has **not been compiled on Windows** - all of it is env-gated off by default, but a Windows rebuild now pulls it in.
+### dp4a int8 prefill experts: GATE FAILED, not integrated (2026-11-29/30, lab, branch lab-a2 @ 9cf9c3cc)
+
+Owner authorised the lossy trade; the Phase 0 kill gate stopped the project before any code landed. Nothing integrated, config untouched (md5 0adbd0f6408838be50244522ea6c822d), no commit, no push, no quality price paid.
+
+**The fact that shaped the work (new):** `run_prefill_moe` does NOT run block-dot kernels for the prefill expert product. It dequantises the expert weights to fp16 in a VRAM scratch and calls cuBLAS:
+- `k::decode_f16(Ly.ty[0], sl, 2*F*C, X.w16, g_s)` then `gemm16(X.w16, 2*F, C, X.ex16, cnt_e, X.gu32, 2*F)` at `src/ik2/ik2_main.cu:2572/2577` (offload path) and `:2776/2781` (resident); down at `:2580` / `:2802`; `gemm16` = `cublasGemmEx` fp16 operands + `CUBLAS_COMPUTE_32F` (`ik2_main.cu:475`).
+- 20,607-token prefill on this binary: 68.49 s (300.9 tok/s), 98.5 GiB copied, tier 301 slots. `IK2_PROF` phase counters print 0.00 s in prefill (pre-existing instrumentation gap), so the 100K split stands at attention 196 / experts 149.8 / dense 70.9 s.
+
+**Microbench (standalone, sm_61, /tmp/pf8a8.cu, /tmp/pf8a8b.cu), int8 dp4a with per-32 fp16 scales vs cublasGemmEx fp16, identical data:**
+
+| shape | M | int8 dp4a | fp16 cuBLAS | ratio |
+|---|---|---|---|---|
+| gate+up 6144x2304 | 4096 | 32.89 ms / 3.53 TOPS | 24.60 ms / 4.71 TF | **0.75x** |
+| gate+up, double-buffered | 4096 | 28.16 ms / 4.12 TOPS | 24.49 ms | **0.87x** |
+| down 2304x3072, dbl-buf | 4096 | 13.75 ms / 4.22 TOPS | 11.29 ms | 0.82x |
+| gate+up, dbl-buf | 512 / 64 | - | - | 0.86x / 0.49x |
+| brief shapes 2304x2304 / 1152x2304 | 4096 | 12.50 / 6.16 ms | 8.81 / 3.67 ms | 0.70x / 0.60x |
+
+x->int8 quantisation once a chunk: 0.77 ms at M=4096 (negligible). Accuracy vs CPU double reference: worst relative error 3.0e-7. Overflow check: max |32-value group sum| **1.05e5** against 2.1e9 int32 => 2x10^4 headroom, so dp4a saturation is NOT a failure mode here.
+
+**Peak check (why the null is not just a lazy kernel):** a pure dp4a register loop measures **26.94 TOPS / 13.47 TMAC/s** = 4x the 6.85 TFLOPS FFMA peak, exactly NVIDIA's quoted 4x. The silicon has the headroom; our first-cut kernel reaches **15 pct of the dp4a peak** (8x8 outputs a thread => 128 fp32 accumulators, spills), while cuBLAS fp16 already runs at **69 pct of the FFMA peak**. Clearing 1.4x needs >= 6.6 TOPS = **24 pct of the dp4a peak** — plausible for an MMQ-grade kernel (ggml's inner loop is 8 `__dp4a` + 1 FMA per 32 weights = 0.28 instr/weight, Pascal config 256 threads, I tile 64, Q8_1 activations, `d` packed beside the quants), not for a first cut.
+
+**Verdict:** gate = 0.87x at M=4096, bar 1.4x. STOPPED per the gate. Re-entry requires a kernel that measures >= 1.4x on this bench first; ceiling allows ~1.4-2x at MMQ-class efficiency, i.e. the project is real but the payoff is at the optimistic end of the earlier -60..-80 s estimate.
+
+### Quest page-bounded sparse decode attention: GATE FAILED, not built (2026-11-30, lab, branch lab-a2 @ 9cf9c3cc)
+
+Mechanism (upstream PR #1208): exact per-page kmin/kmax over groups of G keys, skip a page whose upper bound cannot beat the running max. Kill gate set at 40 pct of pages skipped at 100K before any kernel work.
+
+Measured on OUR live KV (scratch probe over the stored fp8 rows, 32 decode tokens an arm, the 4 full-attention layers, nk >= 4096):
+
+- G=16: 40k 1,018/542,822 = 0.2 pct; 100K 503/1,352,148 = 0.04 pct
+- G=32: 40k 10/310,248 = 0.003 pct; **100K 7/772,720 = 0.0009 pct**
+- G=64: 40k 9/155,248 = 0.006 pct; 100K 0/386,384 = 0 pct
+
+Why: q.k on this model is flat per dimension, so a 32-key page's per-dim min/max already spans nearly the full range and the bound lands **10-20x above the real page max** (smax medians 23.15 at 40k, 18.21 at 100K). Metadata would have cost 51 MB at G=32 (100 MB at G=16) of resident VRAM on a card with 0 free at 131K - which would have had to be justified even if the fraction had cleared.
+
+Verdict: STOP. No IK2_QUEST, no kernel, no config change, no quality price paid (nothing fires, so nothing was traded). Upstream's 128K 4.5 -> 34.67 tok/s describes a KV whose scores are far more concentrated than this model's.
+
+Consequence for the campaign: the 4 full-attention layers genuinely must scan ~100K keys each token, and A2S+AT4 already run them at a per-key serial chain that four attempts failed to beat. Deep decode attention is closed by measurement from both directions.
+
+Probe deviations (fixer, verbatim): the first two probe builds were wrong (a shared scalar qd every thread overwrote; a reduction summing 128 different keys) and are not used; one kv/query head per layer visit was sampled rather than all 16; 32 tokens an arm, single run.
+
+### CORRECTION: the unpack is NOT ~35 ms at 100K, and the audit table is not 400x wrong
+
+The re-attribution round reported the unpack as `215.0 GB/s`, "~35 ms at 100K", and the audit's 13.86 s as "~400x too high". The rate is right; the extrapolation is wrong.
+
+- The call count was taken on a 5,000-token prompt (480 calls = 48 visits x 10 blocks). At 5k, `kRelbRows` pins `Tq = 512`, so a visit unpacks its prefix in ~10 blocks over 2 passes. At 99,674 tokens `Tq = 112`, so a pass needs ~890 blocks and there are 25 passes. The unpack cost per visit is O(nk^2/Tq) - the block multiplier alone is three orders of magnitude larger at depth. A 5k prompt is structurally blind to it, which is why the earlier A2 probe measured at depth instead.
+- The depth number already exists: the A2 probe (2026-11-26) forced the unpack to once-per-pass at 99,674 tokens and saved **27.9 s of 710.10 s = 3.9 pct** (710.10 -> 682.20 s). That is the unpack's real cost at depth.
+- Consistency check: 5.5 pct (the measured vec16 gain in isolation, 1.424 -> 1.346 ms a pass) of ~25-28 s = **1.4-1.5 s**, against the **1.25 s** observed in-engine. The null and the microbench agree; nothing is hidden and nothing is 400x off.
+- Correct reading of UNPKV: the geometry rewrite worked as predicted and simply had ~1.5 s to win. Geometry is exhausted (215 -> 227 GB/s is 84 pct of the 256 GB/s floor); the only remaining play is not unpacking the prefix per block at all, which is the A2 project already closed at a 1.039x ceiling.
+
+What DOES stand from the round, measured on shape:
+- The softmax runs at **126.4 GB/s**, not 164, and the prescribed widening (`uint4`, 8 values a thread) is **106.4 GB/s = 16 pct SLOWER** - the kernel is dependency-bound (one `expf` per value in a serial online max/sum), not load-width bound. The audit's (a') prescription is refuted. If that kernel is worth anything it is by cutting WORK (join the two passes, `exp2`, keep a row's probabilities in registers), which remains unattributed.
+- `KD = 1024` (`Hkv*128`, Hkv=8) confirmed from the engine's own printf.
+
+Consequence: prefill micro-optimisation still closes, but for the correct reason (geometry exhausted at 84 pct of the floor; the softmax's cheap fix is backwards), NOT because the audit's per-kernel seconds were fiction. The one open number is the softmax's real cost at depth, which needs the `IK2_ATTPROF` event instrument run at 99,674 tokens.
+
+### FINAL prefill micro attribution (in-engine, supersedes both earlier estimates)
+
+`IK2_ATTPROF` (cudaEvent ring, no in-loop syncs, 0/9,280 untimed calls of 26,312), live prefill knobs, `--gen 1`:
+| prompt | unpack | probs |
+|---|---|---|
+| 20,607 tok (wall 61.86 s) | 0.178 s, 1,968 launches | 2.731 s, 1,968 launches |
+| 99,674 tok (wall 415.73 s) | **6.826 s**, 26,312 launches, 1.553 TB -> **227.5 GB/s** | **38.394 s**, 11,760 launches, 6.615 TB -> **172.3 GB/s** |
+Blocks a visit: 548 at 99.7k vs 41 at 20.6k (13.4x for 4.8x the tokens) - the O(nk^2/Tq) reading confirmed.
+
+Reading, with the two corrections owned:
+- The audit's softmax **38.36 s is right** (measured 38.394). Its **13.86 s unpack is ~2x high**, not 400x - my "blocks multiply" objection was directionally right and my "27.9 s at depth" figure was wrong in the other direction; the instrument supersedes both.
+- The A2 probe's 27.9 s differential (unpack once per pass) exceeds this kernel's entire 6.83 s. That cannot be pure unpack saving: the probe also stopped re-materialising the f16 prefix buffer per block, so the differential includes downstream read savings and/or run-to-run noise on a 710 s arm. Unresolved, and it does not change the verdict, but the 27.9 s number must not be quoted as "the unpack costs 28 s" again.
+- UNPKV's 5.5 pct of 6.83 s = **0.37 s**, so the observed -1.25 s was noise. Geometry is at 89 pct of the floor; ~0.4 s remains.
+
+Work-reduction routes at depth, priced and all closed: joining the two softmax passes needs a 199 KB score row (nk*2 B) resident, 4x the 48 KB shared cap and 1 GiB against a 512 MiB buffer; `expf`->`exp2` is already emitted (MUFU.EX2, qk scale pre-folded at main.cu:2664-2666); probabilities in registers only fit nk <~ 16K, and cross-slice normalisation forces the second pass back.
+**PRE-FILL MICRO-OPTIMISATION CLOSED at ~416 s / 100K, 47 pct of the FFMA peak.** The only structural route left is extending `attn_flash_f16_kernel` coverage to the layers the chunked path still owns - a redesign (the kernel itself needs 88,064 B of shared, 1.83x the sm_61 per-block cap), not a tuning pass.
+
+## CAMPAIGN CLOSE (2026-11-30) - final state, both boxes
+
+### Numbers
+| metric | campaign start | now | ratio |
+|---|---|---|---|
+| shallow decode (CLI, 71-token prompt) | 18.0 tok/s (55.6 ms) | **23.3 tok/s (43.5 ms)** | 1.29x |
+| 40k decode | 107.0 ms/token | **54.4 ms/token** | 1.97x |
+| 100K decode | 170.5 ms/token | **~68 ms/token** | 2.51x |
+| 100K prefill | 1,065 s (93.6 tok/s) | **~416 s (240 tok/s)** | 2.56x |
+| 100K request (128-token answer) | ~1,087 s | **~425 s** | 2.56x |
+
+### Shipped and live on the lab (config md5 0adbd0f6408838be50244522ea6c822d, 21 env keys)
+Decode: A2S split attention (3.26x kernel), AT4 full-layer tiled attention (-2.2 pct at 40k), EXPA NVFP4 expert kernels (+12 pct at 40k), EXPB row-inversion (-2.6 pct), HEADQ Q5_K head rows-in-flight (-35 pct on the head), DOWNREG 4-blocks/SM (-1.34 pct), PROMOTE tier-slot promotion (+7.5 pct shallow), (c) token path keeps its CPU lane, #1262 offload guard.
+Prefill: A0 fp16 score buffer (+50 pct at 100K), SC_MB 512 (score budget, -22.8 pct wall), PV split-K (-112 s per 100K), chunk 4096 (-3.7 pct).
+Correctness: tail-skip fill-slot OOB fix, wrong-conversation prefix-cache restore fix, fatal-exit deadlock fix.
+Defaults/policy: thinking level low, cache bias 0.15, tail skip 4, KV fp8/CCACHE/E4LUT/XGLOBAL/CPU_FRAC 0.5 as code defaults, CPU vision on CPU.
+
+### Closed by measurement (do not reopen without new evidence)
+- Prefill micro-optimisation: unpack 6.83 s at 227.5 GB/s (89 pct of floor, ~0.4 s left); softmax 38.39 s at 172.3 GB/s and structurally stuck (199 KB row vs 48 KB shared); join-passes / exp2 / register-resident all unreachable. Only route = flash-kernel coverage, a redesign.
+- dp4a int8 prefill: gate failed at 0.87x (bar 1.4x); the prefill expert product is dequant-to-fp16 + cuBLAS, and cuBLAS already runs at 69 pct of the FFMA peak. dp4a peak is 4x FFMA but a first-cut kernel reached 15 pct of it.
+- Quest page-bounds: 0.0009 pct of pages skippable at 100K (bound 10-20x above the real page max). Deep attention is skippable from neither side.
+- Fused sm_61 prefill attention: forbidden arithmetically (needs 51.3 pct of FFMA peak for a 10 pct win; the m16n8k16 shim caps issue at 50.0 pct before a load).
+- Routing-D2H overlap: D2H wait 0.05 us/visit; the 3.65 ms of gaps is 45 us/visit of host enqueue, unreachable without breaking the CPU-lane contract.
+- Hit/miss launch fusion: ceiling 0.24 ms/token. Tier-order `layers`: -27 pct here (tier is 10 pct of experts). SC_MB 768: -16.4 s prefill for +1.6-1.9 pct decode, declined by the owner. CPU_FRAC 1.0: inside noise of 0.5 and saturates the lane.
+- Also closed earlier: KV 4-bit V, smem staging (+9.7 pct worse), P-split increase, fp16 packed math (1/64 rate), 2-warp GEMV (noise), fp32 SGEMM blanket (1.42x), K-quant format specialisation (0.5 pct ceiling), PolyStrata on this box (decode much slower than Maya).
+
+### State at close
+- Lab `/home/lab/maya`: `lab-a2` @ `9cf9c3cc` = `origin/ik2-tuned` = fork; src tree clean; 34 untracked bench files archived to `~/bench-archive/2026-11-30` (repo untracked count now 0); server UP 8095 `/v1/models` 200, engine `--chunk 4096`, GPU 7,897/208 MiB.
+- Windows `C:\LLM models\project-maya`: `ik2-tuned` @ `9cf9c3cc` = `fork/ik2-tuned`; no server, no engine, nothing on 8095-8105, GPU 6,585 MiB free. Untracked: `labport/` (gate harness, kept) and `stall-watch.ps1` (kept). Live config md5 `c4a61e65c6e4170ef62ae32b5d388725` (13 keys, EXPA only) - NOT rebuilt since the fork gained the lab-only code.
+- Behavioural gates (nvcc is not byte-reproducible here): canonical `IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`, POP_OUT set, PVSK/XGLOBAL/SCFP16/SC_MB unset, `/tmp/ids-512.txt` `--chunk 1` -> payload `1c874e32e7023ab4`, NLL 2.754963, PPL 15.720465, greedy 40 @65 `de1aa7dbdeb2be5a`. 40k depth stream with the live gates `e3830cb138`.
+- Known open, uncommissioned: the intermittent Windows start-of-request stall (one sighting since `stall-watch.ps1` armed; the watcher will capture GPU/RAM/disk/threads if it recurs); `save_port` silently bumping a second launch to 8096+; the Windows box has not been rebuilt against the current fork tip.
