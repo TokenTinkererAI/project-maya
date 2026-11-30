@@ -2572,6 +2572,8 @@ def prompt_memo_on() -> bool:
 
 
 TURN_TRACE = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
+# (MAYA_LOOP_GUARD_PACE=0: the loop guard's withheld tail leaves in bursts, as before this setting)
+LOOP_PACE = os.environ.get("MAYA_LOOP_GUARD_PACE", "") not in ("0", "off", "false", "no")
 TURN = {}          # (MAYA_TURN_TRACE) this request's clock marks, CLOCK_MONOTONIC ms - the engine's trace line is on the same
 
 
@@ -4694,9 +4696,18 @@ class Service:
                         act = guard.push(t, len(produced)) if not closed else None
                         if act is not None:
                             break                       # (gen.close(): STOP + drain, still holding the FIFO)
-                        while sent < len(produced) - (guard.hold if not closed else 0):
-                            sent += 1
-                            yield produced[sent - 1]
+                        # what may go now: everything before the guard's tail (LOOP_PACE: one token an engine
+                        # token, so a held run leaves as it was written instead of in a burst when the tail
+                        # shortens - the tail itself and the end of the answer drain below are unchanged)
+                        bound = len(produced) - (guard.hold if not closed else 0)
+                        if LOOP_PACE:
+                            if sent < bound:
+                                sent += 1
+                                yield produced[sent - 1]
+                        else:
+                            while sent < bound:
+                                sent += 1
+                                yield produced[sent - 1]
                     if closed:
                         break                           # (gen.close(): STOP + drain, still holding the FIFO)
                     if t0 is None:

@@ -15,9 +15,11 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import loop_guard as LG  # noqa: E402
+from serve import server as S  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (IM_END, LOOP_STOP_NOTE, THINK_NOTE, THINK_RESTARTS, ByteTokenizer, Service, check_request_sampling,  # noqa: E402
                           loop_guard_setting, serve)
@@ -455,6 +457,73 @@ def run(svc, max_new=3000, sampling=None, thinking=False, prompt="go"):
         elif kind == "done":
             done = val
     return reasoning, content, done, seen
+
+
+class Pace(unittest.TestCase):
+    """LOOP_PACE (MAYA_LOOP_GUARD_PACE): pacing the release changes when a withheld token leaves the stream, never
+    what leaves - the same text, the same truncation, the same continuation prompt.  Bursty (off): everything before
+    the guard's tail goes out at once, so a tail that shortens leaves in one burst; paced (on): one token an engine
+    token, and the rest at the answer's end."""
+
+    def stream(self, pace, engine):
+        svc = Service(engine, engine.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        with mock.patch.object(S, "LOOP_PACE", pace):
+            (reasoning, content, done, seen) = run(svc, sampling={"temperature": 0})
+        return content, done["finish"], [c[1] for c in engine.calls], seen
+
+    def test_a_loop_is_cut_at_the_same_token_either_way(self):
+        out = []
+        for pace in (False, True):
+            eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
+            content, finish, calls, _ = self.stream(pace, eng)
+            out.append((content, finish, calls))
+        self.assertEqual(out[0], out[1])
+        self.assertTrue(out[1][1] == "stop" and len(out[1][2]) == 2)     # (the loop was still broken, once)
+
+    def test_the_paced_release_holds_at_most_one_token_an_engine_token(self):
+        # a ten-token phrase twice: the guard's tail grows, then shortens - the burst's own case
+        script = ("what an Inkling 2 engine in Maya reads " * 2) + "and stops.\n"
+
+        def written_and_sent(pace):
+            eng = LoopingEngine(Tok(), None, None, script=script)
+            log = []                                    # ("t", id) the engine wrote it, ("o", id) the stream sent it
+            real = eng.generate
+
+            def generate(*a, **kw):
+                for t in real(*a, **kw):
+                    log.append(("t", t))
+                    yield t
+            eng.generate = generate
+            svc = Service(eng, eng.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            real_sliced, boundary = svc._sliced, []
+
+            def sliced(*a, **kw):
+                for x in real_sliced(*a, **kw):
+                    if x is not None:
+                        log.append(("o", x))
+                    yield x
+            svc._sliced = sliced
+            with mock.patch.object(S, "LOOP_PACE", pace):
+                reasoned, content, done, _ = run(svc, sampling={"temperature": 0})
+            per_token, n_out = [], 0
+            for kind, _ in log:
+                if kind == "t":
+                    per_token.append(n_out)
+                    n_out = 0
+                else:
+                    n_out += 1
+            per_token.append(n_out)
+            boundary.append(content)
+            return content, per_token
+
+        bursty, bursty_per = written_and_sent(False)
+        paced, paced_per = written_and_sent(True)
+        self.assertEqual(bursty, paced)                       # (the same text, every token)
+        self.assertEqual(paced, script)
+        self.assertEqual(sum(bursty_per), sum(paced_per))     # the same tokens go out
+        self.assertLessEqual(max(paced_per[:-1]), 1)          # paced: one an engine token, at most
+        self.assertLessEqual(paced_per[-1], LG.HOLD_MAX)      # (the end drains what the tail still held)
+        self.assertGreater(max(bursty_per[:-1]), 1)           # (and the bursty release really does burst here)
 
 
 class Server(unittest.TestCase):
