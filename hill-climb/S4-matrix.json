@@ -1,0 +1,229 @@
+[
+ {
+  "over": {},
+  "sizes": [
+   1,
+   2,
+   3,
+   16,
+   65,
+   200
+  ],
+  "rows": [
+   {
+    "n": 1,
+    "toks": 3,
+    "done": "DONE 3 1 155.2 68.9 length 0 0 0",
+    "dead": false
+   },
+   {
+    "n": 2,
+    "toks": 3,
+    "done": "DONE 3 2 36.3 64.4 length 0 0 1",
+    "dead": false
+   },
+   {
+    "n": 3,
+    "toks": 3,
+    "done": "DONE 3 3 36.9 62.5 length 0 0 2",
+    "dead": false
+   },
+   {
+    "n": 16,
+    "toks": 3,
+    "done": "DONE 3 16 328.2 73.2 length 0 0 3",
+    "dead": false
+   },
+   {
+    "n": 65,
+    "toks": 3,
+    "done": "DONE 3 65 416.8 67.9 length 0 0 16",
+    "dead": false
+   },
+   {
+    "n": 200,
+    "toks": 3,
+    "done": "DONE 3 65 0.0 63.8 length 0 0 65",
+    "dead": false
+   }
+  ]
+ },
+ {
+  "over": {
+   "IK2_CPU_FRAC": "0"
+  },
+  "sizes": [
+   1,
+   2,
+   3,
+   16,
+   65,
+   200
+  ],
+  "rows": [
+   {
+    "n": 1,
+    "toks": 3,
+    "done": "DONE 3 1 139.4 66.0 length 0 0 0",
+    "dead": false
+   },
+   {
+    "n": 2,
+    "toks": 3,
+    "done": "DONE 3 2 40.1 63.5 length 0 0 1",
+    "dead": false
+   },
+   {
+    "n": 3,
+    "toks": 3,
+    "done": "DONE 3 3 37.7 67.2 length 0 0 2",
+    "dead": false
+   },
+   {
+    "n": 16,
+    "toks": 3,
+    "done": "DONE 3 16 324.5 68.6 length 0 0 3",
+    "dead": false
+   },
+   {
+    "n": 65,
+    "toks": 3,
+    "done": "DONE 3 65 406.3 70.3 length 0 0 16",
+    "dead": false
+   },
+   {
+    "n": 200,
+    "toks": 3,
+    "done": "DONE 3 65 0.0 59.5 length 0 0 65",
+    "dead": false
+   }
+  ]
+ },
+ {
+  "over": {
+   "IK2_STAGE": "4"
+  },
+  "sizes": [
+   1,
+   2,
+   3,
+   16,
+   65
+  ],
+  "rows": [
+   {
+    "n": 1,
+    "toks": 3,
+    "done": "DONE 3 1 143.4 66.5 length 0 0 0",
+    "dead": false
+   },
+   {
+    "n": 2,
+    "toks": 3,
+    "done": "DONE 3 2 38.8 63.6 length 0 0 1",
+    "dead": false
+   },
+   {
+    "n": 3,
+    "toks": 3,
+    "done": "DONE 3 3 36.0 61.4 length 0 0 2",
+    "dead": false
+   },
+   {
+    "n": 16,
+    "toks": 3,
+    "done": "DONE 3 16 287.9 65.0 length 0 0 3",
+    "dead": false
+   },
+   {
+    "n": 65,
+    "toks": 3,
+    "done": "DONE 3 65 411.1 65.5 length 0 0 16",
+    "dead": false
+   }
+  ]
+ },
+ {
+  "over": {
+   "IK2_STAGE": "4",
+   "IK2_CPU_FRAC": "0"
+  },
+  "sizes": [
+   1,
+   2,
+   3,
+   16,
+   65
+  ],
+  "rows": [
+   {
+    "n": 1,
+    "toks": 3,
+    "done": "DONE 3 1 149.3 68.6 length 0 0 0",
+    "dead": false
+   },
+   {
+    "n": 2,
+    "toks": 3,
+    "done": "DONE 3 2 37.7 63.1 length 0 0 1",
+    "dead": false
+   },
+   {
+    "n": 3,
+    "toks": 3,
+    "done": "DONE 3 3 36.1 62.4 length 0 0 2",
+    "dead": false
+   },
+   {
+    "n": 16,
+    "toks": 3,
+    "done": "DONE 3 16 326.4 67.0 length 0 0 3",
+    "dead": false
+   },
+   {
+    "n": 65,
+    "toks": 3,
+    "done": "DONE 3 65 399.8 69.2 length 0 0 16",
+    "dead": false
+   }
+  ]
+ },
+ {
+  "over": {
+   "IK2_STAGE": "64",
+   "IK2_CPU_FRAC": "0"
+  },
+  "sizes": [
+   1,
+   2,
+   3,
+   16
+  ],
+  "rows": [
+   {
+    "n": 1,
+    "toks": 3,
+    "done": "DONE 3 1 145.3 82.5 length 0 0 0",
+    "dead": false
+   },
+   {
+    "n": 2,
+    "toks": 3,
+    "done": "DONE 3 2 42.5 71.0 length 0 0 1",
+    "dead": false
+   },
+   {
+    "n": 3,
+    "toks": 3,
+    "done": "DONE 3 3 41.0 75.5 length 0 0 2",
+    "dead": false
+   },
+   {
+    "n": 16,
+    "toks": 3,
+    "done": "DONE 3 16 302.7 79.0 length 0 0 3",
+    "dead": false
+   }
+  ]
+ }
+]

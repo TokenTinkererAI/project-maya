@@ -1,0 +1,26 @@
+maya-ik2: 24 layers (20 sliding), 128 experts (8 a token), width 2304, vocab 200058; 1 shards
+looped: layers 6 .. 17 run 3 times - 48 layer visits a token; message gates of rank 64
+kernel tuning: NVFP4's scales read from the constant table (filled from the decode itself)
+kernel tuning: the NVFP4 pair dot reads its input through global memory (no staging, no barrier)
+conversation cache: snapshots keep their token prefix and outlive a reset
+experts 11.4 GiB, dense weights 0.9 GiB as blocks, K / V cache 2.2 GiB, 6.9 GiB free: the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU
+layout: unsloth's GGUF_shard_rewrite (llama.cpp master)
+kv cache: FP8 E4M3 (2.23 GiB across 48 layer visits)
+attention scores: FP32 (IK2_SCFP16=0), 256 MiB lg (67108864 scores), 128 MiB lg16 (Tq 21 at --max-context 131072)
+dense weights in VRAM: 0.6 s; GPU 0: 3.5 GiB of 8.0 free
+experts in pinned memory: 11.4 GiB; allocating 1.3 s, reading 0.1 s (141.94 GiB/s)
+expert cache, GPU 0: 309 slots across 4 pools (1.2 GiB); load 2.1 s in all
+  pool 0: 8 slots of 3.0 MiB (0.0 GiB, 4 layers)
+  pool 1: 49 slots of 3.4 MiB (0.2 GiB, 5 layers)
+  pool 2: 8 slots of 3.6 MiB (0.0 GiB, 3 layers)
+  pool 3: 244 slots of 4.3 MiB (1.0 GiB, 12 layers)
+warm: 309 experts (1.2 GiB) copied in 0.1 s
+kv lending: 16 buffers of 2.00 GiB lend the rows no position has reached to experts (8192 positions kept free)
+lane parity: off - an expert format the exact lane does not have
+offload: 309 of 3072 experts in VRAM (1.2 GiB), the rest fetched by the GPU from pinned host memory through 5 staging pools (0.27 GiB); tokens take the resident path's launches, a CUDA graph each
+prompt: 65 tokens in 0.78 s (83.4 tok/s); experts 0.24 s of it, uploads 0.01 s; cache 649 hits, 2860 misses, 10.9 GiB copied
+68014,371,150212,11,152703,68014,368,38297,12,17,12,32186,149884,149878,159927,180048,12,65026,164288,13,149917,150920,151167,149914,149876,154305,149876,153739,150390,183590,11,149935,149878,157579,149879,150190,13,68014,50546,31757
+offload: 0 picks, 0.0% in the VRAM tier, 0.0% in staging, 0.0% fetched (0.00 GiB, 0.0 MiB a token), 0.0% on the CPU lane
+  kv lending: 481 experts lent (1.85 GiB, from position 8357 up), 481 copied, 0 given back; 0.00 s of host time
+generation: 39 tokens in 1.89 s (20.68 tok/s); cache 10477 hits, 4499 misses in it
+generated: 68014 371 150212 11 152703 68014 368 38297 12 17 12 32186 149884 149878 159927 180048 12 65026 164288 13 149917 150920 151167 149914 149876 154305 149876 153739 150390 183590 11 149935 149878 157579 149879 150190 13 68014 50546 31757

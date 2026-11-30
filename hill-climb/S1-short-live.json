@@ -1,0 +1,62 @@
+[
+ {
+  "label": "n=1 max_new=1 rep0",
+  "dead": false,
+  "toks": [
+   151191
+  ],
+  "done": "DONE 1 1 385.9 0.1 length 0 0 0",
+  "t": 0.39
+ },
+ {
+  "label": "n=1 max_new=1 rep1",
+  "dead": false,
+  "toks": [
+   151191
+  ],
+  "done": "DONE 1 1 0.0 0.0 length 0 0 1",
+  "t": 0.0
+ },
+ {
+  "label": "n=2 max_new=2 rep0",
+  "dead": false,
+  "toks": [
+   35253,
+   220
+  ],
+  "done": "DONE 2 2 133.2 155.6 length 0 0 1",
+  "t": 0.29
+ },
+ {
+  "label": "n=2 max_new=2 rep1",
+  "dead": false,
+  "toks": [
+   35253,
+   220
+  ],
+  "done": "DONE 2 2 0.0 147.1 length 0 0 2",
+  "t": 0.15
+ },
+ {
+  "label": "n=3 max_new=3 rep0",
+  "dead": false,
+  "toks": [
+   68014,
+   40,
+   23064
+  ],
+  "done": "DONE 3 3 144.2 262.8 length 0 0 2",
+  "t": 0.41
+ },
+ {
+  "label": "n=3 max_new=3 rep1",
+  "dead": false,
+  "toks": [
+   68014,
+   40,
+   23064
+  ],
+  "done": "DONE 3 3 0.0 252.2 length 0 0 3",
+  "t": 0.26
+ }
+]

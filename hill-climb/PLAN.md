@@ -1886,3 +1886,99 @@ So none of the three named suspects owns the floor; the snapshot machinery is wo
   31.4-32.1 an hour earlier. Within the whole-run swing measured last round (27.3-32.1), not a regression from pacing.
 - No source edit for Task B, no rebuild: `build/Release/maya-ik2.exe` is the same 11/28 17:24 binary (10,313,728 B),
   so the canonical identity and `ik2_kernels_test` are untouched.
+
+## THE POOL-FLOOR DEATH ON A SHORT PROMPT - mechanism pinned, rollout BLOCKED (2026-12-01)
+
+A 1-3 token `GEN` killed the engine with `expert cache: no slot free (slots 8, active 8, prob 8, main 0, pinned at
+t 8, lazy 0, freq 2, tick 5)`. Reproduced, attributed, and the fix found - but the shipped binary cannot be replaced
+under the gates (one kernel check is red in the tree), so **nothing was rolled out**; 8095 is back on the 11/28
+binary and the live config is unchanged (md5 `c4a61e65c6e4170ef62ae32b5d388725`).
+
+### STEP 1 - reproduction (the shipped binary, `build\Release\maya-ik2.pre-shortpf.exe`, 11/28 17:24)
+Raw `--serve`, one request in a fresh process, live 13-key env, `GEN 1 <ids>`:
+| ids | result |
+|---|---|
+| 1,2,3 | **DEAD** `no slot free (slots 8, active 8, prob 8, main 0, pinned at t 8, lazy 0, freq 2, tick 5)` |
+| 7,8,9 | **DEAD** (freq 2, tick 5) |
+| 1000,2000,3000 | **DEAD** (freq 3, tick 5) |
+| 50000,60000,70000 | **DEAD** (freq 0, tick 46) |
+| 4,5,6 / 100,200,300 / 123456,7,89012 / 5 / 3,3,3 | DONE (tokens returned) |
+
+CLI, same box: `maya-ik2 --tokens 1,2,3 --gen 4` -> rc 1 with the same line; `--tokens 4,5,6 --gen 4` -> rc 0. So it
+is not a serve-mode artefact and not size alone - it is which experts the three tokens route to.
+
+### STEP 1 - the mechanism, with the deciding lines
+- `src/ik2/ik2_main.cu:1032` - the `die()` in `ExpertCache::alloc_slot` (987-1035): no free slot, and every slot is
+  `P.used[s] >= t`, so neither the probation/main eviction nor `evict_scan` may take one ("pinned at t 8").
+- The pool is at its floor: `const int kPoolFloor = std::max(8, floor_slots);` (1090), i.e. 8 slots for the pools whose
+  slot size has few layers. This is a small pool, not the 330-slot total.
+- A *visit* needs up to `S = T * K` slots **at one tick**, and a slot taken at tick t cannot be given to another
+  expert in that tick (1026). With T=3 and K=8 that is 24 > 8.
+- The allocations come from the **token path**, `if (g_mv && S <= 64)` (the shipped build's line 4808; the tree's
+  4891), which in the 11/28 build calls `EC.get(...)` for every miss. Proof: `IK2_MV=0` on the shipped binary - which
+  skips that path entirely - returns tokens for [1,2,3].
+- Not specific to the newer gates: it reproduces with `IK2_CPU_FRAC=0` and with the live env; the pool is 8 slots in
+  both. POP_OUT/PROMOTE/DOWNREG are not involved (POP_OUT's absence changes nothing; PROMOTE does not exist in the
+  11/28 build).
+
+### STEP 2 - the fix is already in the tree (`75d22725`, with `893219d4`)
+`75d22725` ("the token path keeps its CPU lane beside the offload tier", #1262/#1263) rewrote the token path so it
+takes **no ExpertCache slot**: a tier slot is read where it stands, a link miss is staged in the offload ring, and the
+CPU lane takes any overflow (`n_cpu = n_miss - off_ring`). `alloc_slot` is then never in the token path, so the death
+cannot happen. Verified on a rebuild of the current tree (`build\Release\maya-ik2.tree.exe`, commit 93c85199):
+- 9/9 id sets above return tokens through `--serve`; both CLI cases rc 0.
+- Control: the tree with only the guard reverted (`if (g_mv && S <= 64)`, the pre-#1262 condition) *still* survives -
+  it is the staging internals that fix it, not the condition.
+
+So a 1-3 token prompt already streams through the ring/lane in the tree; no new env gate was written (there is nothing
+to gate - the old behaviour is what dies).
+
+### The price, and why it still cannot ship
+| arm (live env, CLI) | 65 tok `--gen 200`, 3 reps | 20.6k tok `--gen 128` | misses in 200 tok |
+|---|---|---|---|
+| shipped 11/28 | 31.58 / 31.94 / 31.58 (med **31.58**) | 4.59 s = **36.2 ms/tok** | 6.9-7.6k |
+| tree | 26.14 / 25.92 / 26.71 (med **26.14**) | 5.22 s = **41.1 ms/tok** | 17.6-19.5k |
+| tree + `IK2_PROMOTE=1` | 31.57 / 30.92 / 31.20 (med **31.20**) | 4.61 s = **36.3 ms/tok** | 7.4-8.3k |
+
+The safe path may not promote a fetched expert into the tier, so decode misses ~2.5x and shallow decode loses 17 pct;
+`IK2_PROMOTE=1` (already in the tree) puts the promotion back and lands on the shipped binary's numbers. Identity with
+PROMOTE is **byte-identical** (below).
+
+**Blocker (gate failed, so NOT enabled):** `ik2_kernels_test` built from the tree fails one check:
+`FAIL attn_decode_fp8 P=128 raw (nk=16640) 1 of 6144 off (first at 303: got 0.0004839 want 0.000489314)` - |d| 5.4e-6
+against the 5e-6 absolute tolerance at `tests/ik2_kernels_test.cu:2809-2810`, deterministic in 3/3 runs, same with
+`IK2_PROMOTE=1`. It comes from the AT4 decode attention (`c4c2fa19`, 11/29); the 11/28 test binary passes ("all
+passed"). The same case at unit scale passes at 0.23 of its tolerance. Unrelated to this crash, but it is one of the
+required gates, so the binary stays.
+
+Serve gates with the tree + PROMOTE (measured, all green): 1-, 2- and 3-token GENs return tokens, 3 reps each -
+`[151191]` = " head", `[35253, 220]` = "jury ", `[68014, 40, 23064]` = "\n\nI<bytes>"; 200-token gate65 stream
+p90 **35.5 ms**, gaps > 60 ms 3 (the loop guard's hold growth, as before), engine 30.7 tok/s (the 65-token and 40k
+rates are in the table above). The 54.4 ms/token 40k reference did not reproduce on either binary at the 20.6k prompt
+this box has (36.2 shipped / 36.3 tree) - a 40k prompt is not on the box; the pair is what shows no regression.
+
+### Identity (canonical env, both binaries, tree twice)
+`IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`, POP_OUT set, PVSK/XGLOBAL/SCFP16/SC_MB unset:
+- greedy 40 @ `labport\gate65.txt`: ids sha256(space) `7c90ec2168efe339cd79fde6bb012cf5602f91a6b667098d0af4bacad5c121f8`,
+  (comma) `b81b586f6920a58991a7db31171c92f765e5af56b7f4f7e4934af77738eece03`, (comma+nl)
+  `bba34d8b13d385adaa4181d73b06859ee95d1aee8cf103caadeaba4129983b20` - identical on shipped, tree, tree+PROMOTE,
+  and on the tree twice.
+- `--score` gate65[:32] `--chunk 1`: **NLL 4.761659**, PPL 116.9398, payload sha256
+  `c5451eb300eeb33ea729d6758c7058b451a2085f150d1315fb9cef1f12656ecf` - identical everywhere. (The brief's
+  `b128a66c...` / `29a6608e...` did not reproduce under any string or raw-int serialisation I tried; the NLL matches
+  exactly, so the ids and the payload are the canonical ones - my artifacts are above for the next round.)
+
+### What to do next (sized)
+1. **~1 h**: make that one AT4 check green (it is a 0.016 pct relative miss at a cancellation point of a 16,640-key
+   fp32 sum; either the tolerance is one fp32 ulp too tight for the raw case or the kernel's last warp needs the
+   reference's compensation - decide with the AT4 owner). Rebuild, rerun `ik2_kernels_test`.
+2. Then the rollout is mechanical: `build\Release\maya-ik2.exe` <- the tree build (kept at
+   `build\Release\maya-ik2.tree.exe`), and `"IK2_PROMOTE": "1"` added to the live config's env (backup
+   `.bak-pre-shortpf`). Identity and rate are proven equal above; that is a one-key config diff.
+3. If the tree must stay unshipped, the alternative is backporting the `off_tok` staging into the 11/28 token path
+   (the 75d22725 diff, ~1-2 days) - more work than fixing the AT4 check.
+
+### Reachability note
+The live HTTP path is not exposed to this: the chat template makes a `"hi"` message a 16-token prompt (measured, 6
+events, 0.47 s). The death needs a raw `GEN 1..3` client (a health check that sends ids, or the CLI) - the CLI does
+reproduce it.
