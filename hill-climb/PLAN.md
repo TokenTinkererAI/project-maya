@@ -1686,3 +1686,203 @@ Defaults/policy: thinking level low, cache bias 0.15, tail skip 4, KV fp8/CCACHE
 - Windows `C:\LLM models\project-maya`: `ik2-tuned` @ `9cf9c3cc` = `fork/ik2-tuned`; no server, no engine, nothing on 8095-8105, GPU 6,585 MiB free. Untracked: `labport/` (gate harness, kept) and `stall-watch.ps1` (kept). Live config md5 `c4a61e65c6e4170ef62ae32b5d388725` (13 keys, EXPA only) - NOT rebuilt since the fork gained the lab-only code.
 - Behavioural gates (nvcc is not byte-reproducible here): canonical `IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`, POP_OUT set, PVSK/XGLOBAL/SCFP16/SC_MB unset, `/tmp/ids-512.txt` `--chunk 1` -> payload `1c874e32e7023ab4`, NLL 2.754963, PPL 15.720465, greedy 40 @65 `de1aa7dbdeb2be5a`. 40k depth stream with the live gates `e3830cb138`.
 - Known open, uncommissioned: the intermittent Windows start-of-request stall (one sighting since `stall-watch.ps1` armed; the watcher will capture GPU/RAM/disk/threads if it recurs); `save_port` silently bumping a second launch to 8096+; the Windows box has not been rebuilt against the current fork tip.
+
+## SERVE-vs-CLI ATTRIBUTION (2026-11-30, Windows box, `ik2-tuned` @ 524d04af)
+
+Question: served ~24-25 tok/s vs CLI 30-34 on the same box/env. Three cells, one variable at a time.
+Prompt `labport/gate65.txt` (65 ids; decodes to the Inkling-2-Small spec paragraph and re-encodes to the same 65
+ids), 200 new tokens, live env from `maya-inkling-2-mini.json` (13 keys, `IK2_CPU_FRAC=0.5`, `IK2_EXPA=1`).
+
+| cell | path | tok/s (median, range) | TTFT | median / p90 gap |
+|---|---|---|---|---|
+| 1 CLI | `maya-ik2 --tokens @gate65 --gen 200`, 6 runs | **30.4** (29.3-32.1; one 24.04 with a 243 ms stall) | 0.64-0.72 s prefill, 90-102 tok/s | 30.4-33.3 / 33.2-46.9 ms |
+| 2 raw `--serve` | one `GEN 200 <ids>`, 6 reps, no Python | **29.4** client (25.1 with a 330 ms stall); engine DONE 25.25/29.32/29.89/29.10/30.07/29.78 = median **29.55** | 0 first (state cached), 705 ms after the first rep | 32.9-33.4 / 37.1-38.7 ms |
+| 2b raw `--serve` 200x `GEN 1` | one token a GEN | **22.0** | - | 45.1 / 50.4 ms |
+| 3 Python server 8095 | 200 tokens, streamed, `include_usage`, guard ON | **31.0** wall (27.0/31.4/30.6/31.7); engine's own `[maya] done` 30.1/31.8/31.0/32.1 | 0.08 s cached, 0.74 s cold | 31.1 / **63.2** ms (p99 135-284) |
+
+Same-window comparison is the honest one: CLI 31.05 / 32.05 / 32.12 and raw serve 29.6 sit inside the server's
+30.6-31.7, and the engine's own DONE rate through the server (31.6-32.1) equals the CLI's `generation:` rate. A
+later window (23:45, after the restore) had the *engine* at 27.3 with the server at 25.6-27.0 wall - i.e. the swing
+moves with the engine, not with the front end.
+
+### Verdict: no per-token serve-mode deficit; whole-run variance
+- Cell 2 = cell 1 = cell 3 within ~1 tok/s in one window. Decision rule's first branch (cost inside engine serve-mode)
+  is refuted: the raw protocol, with no Python at all, is not faster than the CLI, and the server matches it.
+  The third branch (all inside noise) is the right one, with one correction: the box's engine rate itself swings
+  27.3-32.1 tok/s across windows (expert tier 308-339 of 3072, the CPU lane's adaptive split 0.16-0.50 of the
+  misses per start), so a served/CLI gap of 15 pct can be produced by comparing two windows, minutes apart.
+- The 24-25 figure reproduces only as an **SSE-event rate on short answers**, not as a token rate:
+  `gap.py` as-is now reads bare 28.75 wall / 29.98 steady, tools 27.48 / 29.37; one 200-token run that catches a
+  stall reads 15.6-22.0. On a 64-token answer the client sees 59-50 events for 64 model tokens
+  (the engine's `[maya] done` says 64 tokens in 1.9 s = 33.1 tok/s while the client computes 24.7-29.4 from
+  `events/wall`), because the loop guard and the stop-string hold-back release more than one token per SSE event.
+  Measuring "tok/s" as chunk count on a 50-64 token answer costs 8-20 pct by construction.
+- Sampling path is not it either: temperature omitted (config default 1.0 -> `OutMode::kCand`, downgraded to
+  `kLogits` on the CPU-lane host path at `src/ik2/ik2_main.cu:4411`) 27.8-30.0 vs greedy 28.9-31.2 - inside noise.
+- `GEN 1` per token costs 45 ms, not 30: each one-token request re-enters the prompt path
+  (`ik2_main.cu:7988` `forward_prefill_sup`, DONE `prompt_ms` 35-49 ms for one token). Not a serve-mode property;
+  nothing in the Python server does that (it sends one `GEN 200`).
+
+### The p90 63-92 ms gaps are the loop guard's hold-and-release, not GPU work
+- Cell 1 and cell 2: **0** gaps under 3 ms and 0-1 over 60 ms in 198-199 gaps; p90 35-43 ms. The engine's pipe
+  cadence is flat.
+- Cell 3 (guard ON): 57-70 gaps < 3 ms **and** 33-37 gaps > 60 ms, 44-52 pct of the wall inside the >60 ms gaps,
+  and 25-29 of the 35 slow gaps are immediately followed by a <5 ms gap - a withheld token released with the next.
+- One variable, `MAYA_LOOP_GUARD=0` on the same server: median gap 31.2 ms, p90 **33.8**, p99 37.2, 0/198 gaps
+  over 60 ms, 0/198 under 3 ms; rate unchanged (31.7 wall, 31.9 steady). Raw-socket recv: one event per segment,
+  only 3 of 201 blocks under 3 ms (so it is not Nagle; no `setsockopt` anywhere in serve/server.py).
+- Mechanism: `serve/loop_guard.py:148-155` sets `hold` to the longest run of a candidate period (>= 1 after the
+  first repeat), and `serve/server.py:4697-4699` emits `produced[sent]` in a while loop, so when `hold` drops the
+  held tail leaves in one pass - several SSE events back-to-back, then a stall of their combined GPU time.
+  Throughput is unchanged; only delivery is bunched. GPU util reads 85-90 during those gaps because the engine
+  keeps decoding into the pipe (cell 3's engine clock 31.6-32.1 over a 6.2-6.6 s client span).
+- Expert churn does not explain them: `IK2_TRACE` on one CLI run (48 layers x K=8 = 384 picks/token, 102 distinct
+  experts/token, median churn 12 new experts vs the previous token) gives corr(churn, gap) = **-0.03**; the top
+  decile of gaps has churn 14 vs 12 overall. Not fetch bursts. (The engine prints hit/miss only per run, not per
+  token: `generation: ... cache 68.6-69.6k hits, 6.5-7.5k misses` = 33-38 misses/token, 8.5-11 pct.)
+- `IK2_DROUTE=1`: 9,600 layer-visits (48.2/token), routing D2H 0.272 ms/visit, host orchestration 0.046 ms,
+  lane wait 0.076 ms - but those sum to 3.79 s of a 6.48 s run and the run still made 30.7 tok/s, so the probe's
+  per-visit waits overlap across pipelined layers and must not be read as serialised cost. Closed already as
+  "D2H wait 0.05 us/visit" in the campaign close; nothing new.
+
+### Fix proposal (not applied, not enabled)
+1. Streaming smoothness (cosmetic, throughput-neutral): cap the release at one token per engine token when the
+   held tail is not a detected loop (`server.py:4697`, `min(hold,1)` when `guard.hold` came from `runs[p]==1`), or
+   flush the held tail on a 10 ms timer. 0.5-1 h, plus `serve/test_loop_guard.py` and `serve/test_stop.py`.
+   No engine change, no rebuild, no quality effect.
+2. If a number must be honest at short answers: report `usage.completion_tokens / wall` in `gap.py`/`stall.py`
+   rather than `events/wall`. 10 min, harness only.
+3. Nothing to fix in the engine's serve path: cell 2 with no Python equals cell 1.
+
+### Deviations / environment notes
+- The live server had to be stopped for cells 1 and 2: the 3060 Ti had 305 MiB free with it up (7,720/8,192 MiB),
+  a second engine cannot load. Stopped cleanly (server process, engine exits on stdin EOF), restarted with the
+  original command line afterwards.
+- The first server instance (owner's, started 23:22) ran cell 3 at 23.7/27.1/28.2/15.6; its stdout was not
+  captured, so its engine-side rate is unknown. The restarted instances (23:32, 23:45) report their own DONE rate
+  and read 30.1-32.1 and 27.3 respectively. Same config md5 `c4a61e65c6e4170ef62ae32b5d388725` throughout.
+- Token streams are not reproducible run to run (different token-id hashes each start): the CPU lane's adaptive
+  split (0.16-0.50 of the misses) changes which experts run on the CPU, and CPU vs GPU dots agree on argmax only
+  up to rounding. Rate comparisons are per-run, not token-aligned.
+- `IK2_TRACE` and `IK2_DROUTE` runs are separate arms (trace disables the graph path at `ik2_main.cu:4406`).
+- No source edits, no config edits, no rebuild. `cfg md5` and `git status` unchanged except the new
+  `hill-climb/c*` records.
+
+## LOOP-GUARD RELEASE PACING - shipped (2026-12-01, `ik2-tuned`, commit `c0f554e8`)
+
+`serve/server.py:4701-4712` (the guard branch of `Service._sliced`): the release loop `while sent < len(produced) -
+guard.hold` became `if`, so a withheld run leaves **one token an engine token** and the rest at the answer's end
+(`server.py:4806-4809`, unchanged). The invariant is the same and stronger: it never sends a token the current
+`hold` would not allow, it just stops catching up in a burst when the tail shortens. Detection is untouched -
+`serve/loop_guard.py` was not edited; the same `push()`, thresholds, `Action`s and `drop` all run, and with more of
+the repeat still unsent the truncation (`produced[max(sent, len - act.drop):]`) drops strictly more, never less.
+Escape hatch: `MAYA_LOOP_GUARD_PACE=0` restores the old bursty release exactly (`LOOP_PACE`, `server.py:2577`).
+Backup: `serve/server.py.bak-pre-pace` (md5 `bff045b0472159076f9a7c2586d96a5d`).
+
+### Gates
+`serve/test_loop_guard.py`: **66 tests OK before, 68 OK after** (2 added: `Pace.test_a_loop_is_cut_at_the_same_token_
+either_way` - same text, same finish, same continuation prompt under both pacings - and `Pace.test_the_paced_release
+_holds_at_most_one_token_an_engine_token` - counts streamed ids per engine token: max 1 paced, up to 38 bursty, same
+total). `serve/test_stop.py`: 16 OK (6 skipped), before and after.
+
+### Distribution, 200 tokens on `gate65`, guard ON, 4 reps, port-8097 copy, same window (23:49 vs 23:51)
+| | med | p90 | p99 | gaps>60ms | gaps<3ms | wall tok/s | steady | engine DONE |
+|---|---|---|---|---|---|---|---|---|
+| before (bursty) | 30.7 | **63.7** | 164.8 | 40/34/37/34 | 56/62/60/63 | 28.7/31.6/31.7/31.8 | 31.3-32.0 | 31.4-32.1 |
+| after (paced) | 31.3 | **33.9** | 95.3 | 3/4/4/3 | 6/8/21/6 | 28.7/31.5/31.6/31.6 | 31.3-31.8 | 31.5-32.0 |
+| after, `MAYA_LOOP_GUARD_PACE=0` | 30.4 | 64.5 | 177.5 | 31/34/34 | 79/60/73 | 28.8/31.6/31.6 | 31.5-31.8 | 31.6-32.0 |
+
+Target was p90 <= 40 with the guard ON: met (33.9). "No gaps > 60 ms on a non-looping answer": **not literally met** -
+3-4 per 200 tokens remain, and they are not release bursts. They sit at the same token indices in the before arm
+(index 20 and 84-85 of this answer, 63-128 ms): the point where `hold` *grows* (a 6-token stretch repeats an earlier
+6-token stretch - "What an Inkling 2 engine" said twice), and while a hold is growing nothing may be released. Killing
+those too means weakening the hold itself, i.e. changing detection - out of scope. `under3` 56-63 -> 6-21 is the
+other half of the same story: the remaining sub-3ms gaps are the end-of-answer drain.
+
+### Cost of the pacing (stated plainly)
+The lag no longer returns to `hold` after a spike: it is the largest `hold` the answer ever produced, bounded by
+`HOLD_MAX` (64), drained at the answer's end. Measured on the live 200-token answer: 6-21 tokens arrive in the final
+burst (0.2-0.65 s of text at once). Wall time and the engine's clock are unchanged; what moves is *when* the tail
+appears. That is the trade the brief asked for ("at most one token per engine token"); a 10 ms timer would bound the
+lag instead but would weaken truncation by exactly the tokens released inside the window, so it was not taken.
+
+## THE SMALL-PROMPT FIRST-TOKEN FLOOR - measured, no fix (2026-12-01)
+
+Port-8097 copy of the live config (13 keys), temp 0, `max_tokens` 8, streamed, fresh prompt per size (salts differ
+so the prefix cache cannot help), server's own `first token` line beside the client's TTFT.
+
+| prompt tokens | cold TTFT (client) | engine first token | warm (cached) |
+|---|---|---|---|
+| 17 | 0.359 | 0.294 | 0.062 |
+| 25 | 0.467 | 0.412 | 0.062 |
+| 32 | 0.369 | 0.314 | - |
+| 50 | 0.413 | 0.351 | - |
+| 66 | 0.432 | 0.372 | 0.063 |
+| 82 | 0.455 | 0.394 | - |
+| 97 | 0.467 | 0.406 | - |
+| 128 | 0.491 | 0.431 | - |
+| 258 | 0.611 | 0.550 | - |
+| 513 | 0.799 | 0.739 | 0.068 |
+| 1024 | 1.104 | 1.045 | - |
+| 3143 | 2.816 | 2.753 | 0.075 |
+
+Fit from 128 up: **0.33 s + 0.77 ms/token** (~1,300 tok/s marginal, 3.4 ms/token at 128 falling to 0.78 at 3.1k).
+From 17 to 40 tokens the floor is **flat: 0.29-0.33 s** (24/28/30/31/32/33/34/40 tokens measured across three salts:
+0.288-0.341), so it is a per-request constant, not a per-token cost. Client minus engine = 0.055-0.065 s, the same as
+the warm-cache TTFT: that is HTTP + first event.
+
+### Where the constant goes (engine's own split, CLI on the same ids)
+| prompt | total | `experts` | uploads | misses | copied |
+|---|---|---|---|---|---|
+| 17 | 0.39 s | 0.14 s | 0.01 s | 747 | 2.8 GiB |
+| 178 | 0.63 s | 0.17 s | 0.01 s | 1,557 | 5.9 GiB |
+| 178 + tool schema | 0.84 s | 0.25 s | 0.01 s | 2,771 | 10.7 GiB |
+| 513 | 0.95 s | 0.27 s | 0.01 s | 1,794 | 6.9 GiB |
+
+- **Expert link traffic: ~0.14 s of the 0.39 s at 17 tokens (36 pct).** 48 visits a token x K=8 = 384 picks, deduped
+  to 747 distinct (layer, expert) misses at this size; 747 x ~3.8 MiB = 2.8 GiB read by the GPU out of pinned host
+  memory over PCIe at ~20 GB/s. It does not amortise because at 17 tokens the picks are spread thin: 513 tokens touch
+  only 2.4x the experts for 30x the tokens. `src/ik2/ik2_main.cu:5002-5099` (the visit's miss: CPU lane or link,
+  `late[i]`/`g_offs`), tier decision at `4880-4885`.
+- **The rest of the constant: ~0.25 s = 48 layer-visits x ~5 ms of per-visit latency.** The same 48 visits cost
+  19.8 ms each at T=513 (they carry 30x the work), so per visit ~8 ms is fixed and ~0.023 ms/token is real work.
+  That is enqueue/latency, not arithmetic: at T=17 the GPU work per kernel (~10 us) is smaller than the launch that
+  feeds it. Not the loop-gate threshold: `kLoopGemmMin = 32` (`ik2_main.cu:1754-1759`, `k::loop_gates` token-at-a-time
+  below it) shows no step at 31/32/33/34 tokens (0.381/0.373/0.380/0.374 at one salt, flat across three).
+- **Per start, not per request:** the CUDA graph capture (`ik2_main.cu:3702-3706`, first token of each `OutMode`)
+  costs +0.19 s - raw `--serve`'s first request 0.282 s vs 0.063 s for the next one at the same size. The server
+  already pays it in its start-up warm-up (`warm-up: 0.6-0.7 s (cold kernels captured), 8 tokens`), so the first
+  served request does not: 0.294 s at 17 tokens is the floor, not 0.48 s.
+- **Tools:** the template is the price of its tokens plus routing, not a separate floor: at an equal 178 tokens a tool
+  schema request is 0.84 s against 0.63 s plain, because it touches 2,771 experts instead of 1,557 (+4.8 GiB of link).
+- **Warmth:** the same prompt again is 0.003-0.011 s engine-side (no prefill at all: the conversation state matches),
+  0.061-0.077 s client-side - i.e. the whole floor disappears when the prefix cache hits.
+
+### Variants that do NOT move it (port-8097 copies, engine first token, 17 / 513 tokens)
+`IK2_CPU_FRAC=0`: 0.272 / 0.780. `IK2_POP_OUT` removed: 0.268 / 0.767. `IK2_AT2S=0`: 0.276 / 0.782.
+`IK2_CCACHE=0`: 0.246-0.268 / 0.733-0.770 (-8 pct, and it removes the warm hit entirely). Base: 0.294 / 0.739.
+So none of the three named suspects owns the floor; the snapshot machinery is worth ~20-30 ms at most.
+
+### Fix proposal (not implemented, and not recommended as a small change)
+1. The 64 pct latency term would want the small-chunk prefill to replay a captured CUDA graph instead of ~1,500
+   launches. Not capturable as-is: the expert launches depend on the routing, which is a D2H read mid-layer, so a
+   graph would have to be the routing-free part only (dense/attention/gates) - 1-3 days, unproven, and it touches the
+   decode graphs' shared code. Not "small and proven".
+2. The 36 pct expert term is the 3060 Ti's 330-slot tier (330 of 3,072 experts, 1.3 GiB of 8 GiB): structural on this
+   box. A larger tier is the only lever and VRAM is taken.
+3. The cheapest real win is the one already there: a warm prefix cache costs 0.06 s instead of 0.29-0.43 s, so short
+   turns in one conversation are already off the floor; the floor is the *first* turn of a conversation.
+
+### Honest deviations for this round
+- 8095 was down for the whole session (cells could not run beside it: 305 MiB free of 8,192 with it up). It is back
+  up now on the live config, one engine, nothing on 8096-8105. Restored with stdout captured to
+  `hill-climb/live-server-out-3.log` (the original had no capture; same command line).
+- The engine **dies** on a 1-3 token GEN: `maya-ik2: expert cache: no slot free (slots 8, active 8, prob 8, main 0,
+  pinned at t 8, ...)` then stdin closes (reproduced twice, raw `--serve`, 3-token prompts; 16 tokens is fine). Not
+  part of this task, not touched, but a 1-2 word prompt through a raw protocol would kill the engine - worth a ticket.
+- The UI's "~0.7 s front cost" is not reproducible server-side: engine 0.29 s + HTTP 0.06 s = 0.35 s for a 16-token
+  prompt. The remaining ~0.35 s is client-side (browser/markdown) or a stall; not measured here.
+- Throughput of the shipped change, live 8095 after the restore: engine 30.9 tok/s, wall 28.1-30.6; the same box read
+  31.4-32.1 an hour earlier. Within the whole-run swing measured last round (27.3-32.1), not a regression from pacing.
+- No source edit for Task B, no rebuild: `build/Release/maya-ik2.exe` is the same 11/28 17:24 binary (10,313,728 B),
+  so the canonical identity and `ik2_kernels_test` are untouched.

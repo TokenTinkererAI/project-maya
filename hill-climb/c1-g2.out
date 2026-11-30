@@ -1,0 +1,39 @@
+maya-ik2: 24 layers (20 sliding), 128 experts (8 a token), width 2304, vocab 200058; 1 shards
+looped: layers 6 .. 17 run 3 times - 48 layer visits a token; message gates of rank 64
+kernel tuning: NVFP4's scales read from the constant table (filled from the decode itself)
+kernel tuning: the NVFP4 pair dot reads its input through global memory (no staging, no barrier)
+conversation cache: snapshots keep their token prefix and outlive a reset
+experts 11.4 GiB, dense weights 0.9 GiB as blocks, K / V cache 2.2 GiB, 6.9 GiB free: the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU
+layout: unsloth's GGUF_shard_rewrite (llama.cpp master)
+kv cache: FP8 E4M3 (2.23 GiB across 48 layer visits)
+attention scores: FP32 (IK2_SCFP16=0), 256 MiB lg (67108864 scores), 128 MiB lg16 (Tq 21 at --max-context 131072)
+dense weights in VRAM: 0.7 s; GPU 0: 3.5 GiB of 8.0 free
+experts in pinned memory: 11.4 GiB; allocating 2.0 s, reading 0.1 s (99.31 GiB/s)
+  cpu dot selftest: iq2_xs   n/a (no ggml-cpu quantizer for a test row)
+  cpu dot selftest: nvfp4    rel 0.00e+00 (ggml) (hand)
+  cpu dot selftest: iq2_s    n/a (no ggml-cpu quantizer for a test row)
+  cpu dot selftest: iq3_xxs  n/a (no ggml-cpu quantizer for a test row)
+  cpu dot selftest: q3_K     rel 5.88e-08
+  cpu dot selftest: iq3_s    n/a (no ggml-cpu quantizer for a test row)
+  cpu dot selftest: iq4_nl   rel 1.32e-07
+cpu lane: the dots match a host scalar dequant (rel < 1e-3, a type)
+expert cache, GPU 0: 315 slots across 4 pools (1.3 GiB); load 2.9 s in all
+  pool 0: 8 slots of 3.0 MiB (0.0 GiB, 4 layers)
+  pool 1: 50 slots of 3.4 MiB (0.2 GiB, 5 layers)
+  pool 2: 8 slots of 3.6 MiB (0.0 GiB, 3 layers)
+  pool 3: 249 slots of 4.3 MiB (1.0 GiB, 12 layers)
+warm: 315 experts (1.3 GiB) copied in 0.1 s
+kv lending: 16 buffers of 2.00 GiB lend the rows no position has reached to experts (8192 positions kept free)
+lane parity: off - an expert format the exact lane does not have
+offload: 315 of 3072 experts in VRAM (1.3 GiB), the rest fetched by the GPU from pinned host memory through 5 staging pools (0.27 GiB); tokens take the resident path's launches, a CUDA graph each
+cache bias: 0.15 to the experts in VRAM (IK2_CACHE_BIAS=0 turns it off)
+tail skip: ranks 5..8 left out when not in VRAM (IK2_TAIL_SKIP=0 turns it off)
+prompt: 65 tokens in 0.66 s (97.9 tok/s); experts 0.19 s of it, uploads 0.01 s; cache 812 hits, 1602 misses, 6.1 GiB copied
+68014,371,150212,68014,368,38297,12,17,12,32186,149884,149878,220,18,12,277,12,19,162514,25,220,18,151352,12,73087,158041,149880,220,16,150852,12,73087,152252,11,150141,3863,67,11,149899,149878,220,71184,42,12,2906,151004,13,149917,151352,158041,149914,149876,171765,149879,149876,150212,149880,149876,152134,149876,152084,152496,149884,156948,152668,150220,150051,149914,149876,150162,149890,150441,149935,152124,149881,149878,198531,6,82,152106,149876,150350,149878,150780,164288,150441,11,149880,149876,150162,149890,152073,150317,151004,160098,13,68014,371,150852,157801,11,149920,149876,150212,153971,25,68014,220,150644,220,18,151352,12,73087,158041,196976,34225,302,159501,151371,8,196986,220,16,150852,12,73087,152252,196976,108361,12,2979,11,220,70178,19,8,11,150141,3863,67,198,220,150644,220,142685,150497,220,71532,15,11,220,68341,171838,11,220,19,199636,171838,11,151191,152160,220,71184,198,220,150644,220,19,12,1261,160608,11,220,16,13,18,33,152409,151897,11,220,20,13,24,33,150269,198,220,150644,220,71184,42,151004,11,220,81170,42,180369,198
+CPU lane: 7 threads, 3612 experts computed on the CPU (0.31 ms each at the end), 3722 waited for
+  cpu lane: 3612 experts, 64.4 MiB a token, 0.35 ms a visit avg
+  cpu lane split: 0.50 of the misses (cap 0.50), 1.50 experts a visit, queue 0.46 ms against 0.37 ms of the link
+offload: 0 picks, 0.0% in the VRAM tier, 0.0% in staging, 0.0% fetched (0.00 GiB, 0.0 MiB a token), 0.0% on the CPU lane
+  kv lending: 479 experts lent (1.84 GiB, from position 8397 up), 479 copied, 0 given back; 0.00 s of host time
+generation: 199 tokens in 6.79 s (29.32 tok/s); cache 69116 hits, 6972 misses in it
+generated: 68014 371 150212 68014 368 38297 12 17 12 32186 149884 149878 220 18 12 277 12 19 162514 25 220 18 151352 12 73087 158041 149880 220 16 150852 12 73087 152252 11 150141 3863 67 11 149899 149878 220 71184 42 12 2906 151004 13 149917 151352 158041 149914 149876 171765 149879 149876 150212 149880 149876 152134 149876 152084 152496 149884 156948 152668 150220 150051 149914 149876 150162 149890 150441 149935 152124 149881 149878 198531 6 82 152106 149876 150350 149878 150780 164288 150441 11 149880 149876 150162 149890 152073 150317 151004 160098 13 68014 371 150852 157801 11 149920 149876 150212 153971 25 68014 220 150644 220 18 151352 12 73087 158041 196976 34225 302 159501 151371 8 196986 220 16 150852 12 73087 152252 196976 108361 12 2979 11 220 70178 19 8 11 150141 3863 67 198 220 150644 220 142685 150497 220 71532 15 11 220 68341 171838 11 220 19 199636 171838 11 151191 152160 220 71184 198 220 150644 220 19 12 1261 160608 11 220 16 13 18 33 152409 151897 11 220 20 13 24 33 150269 198 220 150644 220 71184 42 151004 11 220 81170 42 180369 198

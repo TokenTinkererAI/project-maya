@@ -1,0 +1,66 @@
+[
+ {
+  "target": 24,
+  "got_prompt": 25,
+  "cached": 0,
+  "ttft": 0.3442103862762451,
+  "wall": 0.48488831520080566,
+  "chunks": 8
+ },
+ {
+  "target": 28,
+  "got_prompt": 30,
+  "cached": 0,
+  "ttft": 0.3634185791015625,
+  "wall": 0.506772518157959,
+  "chunks": 8
+ },
+ {
+  "target": 30,
+  "got_prompt": 32,
+  "cached": 0,
+  "ttft": 0.3689448833465576,
+  "wall": 0.5097103118896484,
+  "chunks": 8
+ },
+ {
+  "target": 31,
+  "got_prompt": 33,
+  "cached": 0,
+  "ttft": 0.36859989166259766,
+  "wall": 0.5110421180725098,
+  "chunks": 8
+ },
+ {
+  "target": 32,
+  "got_prompt": 32,
+  "cached": 0,
+  "ttft": 0.36640262603759766,
+  "wall": 0.5077183246612549,
+  "chunks": 8
+ },
+ {
+  "target": 33,
+  "got_prompt": 33,
+  "cached": 0,
+  "ttft": 0.36978602409362793,
+  "wall": 0.5149948596954346,
+  "chunks": 8
+ },
+ {
+  "target": 34,
+  "got_prompt": 34,
+  "cached": 0,
+  "ttft": 0.37062978744506836,
+  "wall": 0.5115008354187012,
+  "chunks": 8
+ },
+ {
+  "target": 40,
+  "got_prompt": 40,
+  "cached": 0,
+  "ttft": 0.38074731826782227,
+  "wall": 0.5215034484863281,
+  "chunks": 8
+ }
+]
