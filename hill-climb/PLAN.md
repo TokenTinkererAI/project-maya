@@ -2316,3 +2316,95 @@ by name`. It is a deliberate self-stop, not a CUDA error: there is no `cudaGetEr
   one `.code` block with `print('hi')` in its `<pre>`, its Copy button clicked to "Copied", the bullet list rendered 3
   `<li>`, one `code.inline`, and the answer's tail is `...DONE` with no duplicated token. 24.3 tok/s on the same body
   (`27 tokens`, 57 prompt tokens read in 1.0 s).
+
+## The stall was zero VRAM headroom: ROOM_MB 64 -> 512 (2026-12-01)
+
+The stall is not compute, not the lane, not the D2H: it is the card at **0 MiB free**, so the driver pages and a
+`synchronize`/D2H that has nothing left to wait for still takes seconds. The watch named it on every report. Raising
+the engine's reserved headroom from 64 MiB to 512 MiB removed the stalls in a full measure window and left 268 MiB free
+at the busiest moment (0 before, on every report).
+
+### The evidence, verbatim from `maya-inkling-2-mini.log`
+```
+ik2: stall 3.67 s in the routing D2H's wait (visit 30, layer 6, position 122, 1 token); the last stage launched was "the routing D2H"
+  the visit's compute stream had finished, but the host was still waiting for it
+  the experts' copy stream had finished, but the host was still waiting for it
+  VRAM: 0 MiB free of 8192 MiB
+```
+Counts over the whole log before this change (487 watch lines, as read):
+
+| | before (546 requests, 4887 log lines) |
+|---|---|
+| watch lines (`ik2:` + stream/VRAM/lane) | 487 |
+| stall reports | 120 (22 pct of requests) |
+| worst wait | **69.89 s** (27 tokens - a prefill); median 2.45 s; 7 over 8 s |
+| `VRAM: ... free` on every stall | **0 MiB** (all 120 lines; min = max = 0) |
+| `giving up after` (the exit-3 kill) | 7 |
+| "exit code 3" in the server's own lines | 14 |
+
+The death path is `src/ik2/ik2_watch.h:106-110`: `Wait::done` prints the report, and past `fatal_s()`
+(`IK2_WATCH_FATAL_MS`, 8000 ms default) prints "giving up after X s in <wait>" then `std::exit(3)`.
+
+### The change
+`maya-inkling-2-mini.json`, the live env at `:31` - `"IK2_ROOM_MB": "64"` -> `"512"`, nothing else.
+(The file has a second `IK2_ROOM_MB` at `:62` inside `installer.as_set_up` - that is the setup record, left at 64.)
+- backup: `maya-inkling-2-mini.json.bak-pre-room512`
+- md5 before `70E0B35550D4F1D332BC84236FE9ECBB` -> after **`B745DBD467556E262B009AE45C0A1BE8`**
+- restart (detached, exit 0):
+```
+taskkill /PID 22492 /T /F
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='"C:\LLM models\project-maya\.venv\Scripts\python.exe" -u serve\server.py --engine maya --config maya-inkling-2-mini.json"'; CurrentDirectory='C:\LLM models\project-maya'}
+```
+`/v1/models` 200, one server (pid 12552 owns 8095; the 4124 it was started from re-execs once), one engine
+(pid 21068), only 8095 listening.
+
+### VRAM before/after (`nvidia-smi --query-gpu=memory.used,memory.free --format=csv`)
+| | used | free |
+|---|---|---|
+| before, idle (ROOM 64) | 7798 MiB | **227 MiB** |
+| before, every stall report | - | **0 MiB** |
+| after, idle (ROOM 512) | 7388 MiB | **637 MiB** |
+| after, 232 samples across the workload | max 7757 MiB | **min 268 MiB** (median 457) |
+
+512 was enough - 268 MiB still free at the busiest sample - so 768/1024 were not needed.
+
+### The workload after the change (same body, `measure.py 3`, engine pid 21068)
+| rep | urllib | in-page raw fetch | page's own send |
+|---|---|---|---|
+| 1 | 29.4 (engine's first request, TTFT 4.2 s after the reload) | 33.6 | 27.7 |
+| 2 | 34.3 | 33.8 | 27.4 |
+| 3 | 33.3 | 33.0 | 27.2 |
+
+**Stalls in that window: 0 in 13 requests, 0 `giving up`.** p90 inter-chunk gap 31.5-33.4 ms on the two fetch paths
+(urllib rep 1 37.0 ms - the cold first token).
+
+The page's own send is still ~6 tok/s under the raw fetch. That is **not** the stall and not this config value: it is
+the streaming animations (`serve/web/app.css` shimmer + the sidebar's streaming dot), measured last round. The page
+files were being edited by a designer during this run and were not touched here.
+
+### Identity, once (engine binary unchanged)
+Env: the live knobs (`IK2_AT2S=1 IK2_EXPA=1 IK2_PROMOTE=1 IK2_KVLEND=1 IK2_CCACHE=1 IK2_E4LUT=1 IK2_KV=fp8`) with the
+identity overrides (`IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`), `IK2_WARM`/`IK2_POP_OUT` set, lab gates and
+`IK2_XGLOBAL`/`IK2_WATCH` unset:
+- greedy 40 @ `labport\gate65.txt`: ids sha256 space **`7c90ec2168efe339cd79fde6bb012cf5602f91a6b667098d0af4bacad5c121f8`**,
+  comma `b81b586f6920a58991a7db31171c92f765e5af56b7f4f7e4934af77738eece03` - both exact, and deterministic (2 runs).
+- `--score @labport\gate32.txt --chunk 1`: **NLL 4.761659**, PPL 116.9398, payload sha256
+  **`c5451eb300eeb33ea729d6758c7058b451a2085f150d1315fb9cef1f12656ecf`** (16,409 bytes) - exact.
+- Gotcha for the next reader: with `IK2_XGLOBAL=1` (which `labport\idgate.bat` sets) the greedy ids are
+  `9b3d2b14...` and the NLL is 4.765270. XGLOBAL must be **unset** for the identity anchors; the bat is not the
+  canonical identity env on that one variable.
+
+### On `fatal_s()`
+Do not raise it as a matter of course, but the 8 s kill is the wrong response to *this* failure mode: the wait does
+complete (69.89 s once), the streams are finished, and the only thing that ends badly is that the engine is killed and
+the answer is lost. With the headroom fixed it no longer fires in normal use (0 in the window above). If it fires
+again, a longer fatal (30-60 s) plus the report is strictly more informative than exit(3). **Not changed** - left at
+the default, as instructed.
+
+### Deviations
+- `IK2_WATCH=1` was cleared for the identity runs (the gates are one-shot CLI processes, not the server); it is on in
+  the live config and was on for the whole workload window.
+- The server was stopped twice: once to free the GPU for the identity gates (two engines on an 8 GB card would have
+  reproduced the very failure under study), once for the final restart. The page was down for the identity runs only.
+- The page send could not be measured in the same style as the fetch arms (no chunk observer in that harness); its
+  rate is the engine's own line, as everywhere in this file.
