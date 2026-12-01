@@ -2780,6 +2780,7 @@ void test_fp8_kv() {
         k::attn_decode_fp8(dq, dr, ds, dk, dv, 0, H, KV, D, 0, nk, qpos, scale * k_inv, v_inv, dp, d_rel, 1024, w,
                            scratch, one, 0);
         std::vector<double> want((size_t) H * D);
+        double mag = 0;   // the largest sum of |terms| of an output (the bound below, as the 2500-key case's)
         for (int h = 0; h < H; ++h) {
             const int g = h / (H / KV);
             std::vector<double> l(nk);
@@ -2799,15 +2800,25 @@ void test_fp8_kv() {
             double sum = std::exp(sink[h] - m);
             for (int j = 0; j < nk; ++j) sum += std::exp(l[j] - m);
             for (int d = 0; d < D; ++d) {
-                double o = 0;
-                for (int j = 0; j < nk; ++j)
-                    o += std::exp(l[j] - m) / sum *
-                         (double) e4m3fn_to_f32_host(vc[((size_t) j * KV + g) * D + d]);
+                double o = 0, oa = 0;
+                for (int j = 0; j < nk; ++j) {
+                    const double t = std::exp(l[j] - m) / sum *
+                                     (double) e4m3fn_to_f32_host(vc[((size_t) j * KV + g) * D + d]);
+                    o += t, oa += std::fabs(t);
+                }
                 want[(size_t) h * D + d] = o * (double) v_inv;
+                mag = std::max(mag, oa * (double) v_inv);
             }
         }
+        // (V spans E4M3's whole range here too, and nk is 6.7x the 2500-key case's: the absolute part of the bound
+        //  follows the terms' size and the sqrt of the count, as that case's comment says - a flat 5e-6 was below
+        //  the fp32 floor for a dim whose result cancels, e.g. 4.9e-4 off terms of ~13)
+        const double raw_atol = std::max(1e-6, 3e-6 * mag * std::sqrt(nk / 2500.0));
+        if (!unit_kv)   // (the bound, and what it came out of: what the 16640-key raw case's margin is read against)
+            std::printf("     (raw fp8: mag %.4g, atol %.3g, sqrt(nk/2500) %.2f)\n", mag, raw_atol,
+                        std::sqrt(nk / 2500.0));
         expect(unit_kv ? "attn_decode_fp8 P=128 unit (nk=16640)" : "attn_decode_fp8 P=128 raw (nk=16640)",
-               host(one, want.size()), want, 2e-4, unit_kv ? 1e-6 : 5e-6);
+               host(one, want.size()), want, 2e-4, unit_kv ? 1e-6 : raw_atol);
         for (uint8_t* p : {dk, dv}) cudaFree(p);
         for (float* p : {dq, dr, ds, dp, scratch, one}) cudaFree(p);
     }
