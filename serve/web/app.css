@@ -50,7 +50,11 @@
 .row__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .row__count { font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
 .row__pin { display: grid; place-items: center; color: var(--st-ink-muted); padding-right: 2px; }
-.row__live { width: 7px; height: 7px; margin: 0 6px; border-radius: 50%; background: var(--st-accent); animation: pulse 1.2s ease-in-out infinite; }
+/* a chat being written: a halo, not a heartbeat. A continuous animation anywhere on the page while an answer
+   streams costs the engine ~5 tok/s on this box, so the living state is shown with the same halo the status line
+   uses (hill-climb/PLAN.md, ledger web-anim-cost) */
+.row__live { width: 7px; height: 7px; margin: 0 6px; border-radius: 50%; background: var(--st-accent);
+             box-shadow: 0 0 0 2px var(--st-accent-tint); }
 @keyframes pulse { 50% { opacity: .3; } }
 .row__more { display: grid; place-items: center; width: 28px; height: 28px; flex: none; margin-right: 4px; padding: 0; border: 0;
              border-radius: var(--st-r-sm); background: transparent; color: var(--st-ink-soft); opacity: 0; }
@@ -203,18 +207,25 @@
 .think > summary:hover { background: var(--st-surface-2); color: var(--st-ink-soft); }
 .think > summary .chev { transform: rotate(-90deg); }
 .think[open] > summary .chev { transform: none; }
-.think.is-live .think__title { background: linear-gradient(90deg, var(--st-ink-muted) 0%, var(--st-ink) 50%, var(--st-ink-muted) 100%);
-                               background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
-                               animation: shimmer 1.6s linear infinite; }
-@keyframes shimmer { to { background-position: -200% 0; } }
+/* "Thinking…" while the answer has no text yet: the shimmer's own colours, held still. The sweep, animated, was
+   ~5 tok/s of the stream's decode on this box; a frozen sweep still reads as live, and the accent halo beside it
+   says the model is working. (hill-climb/PLAN.md, ledger web-anim-cost) */
+.think.is-live .think__title { background: linear-gradient(90deg, var(--st-ink-muted) 0%, var(--st-ink) 42%, var(--st-ink) 58%, var(--st-ink-muted) 100%);
+                               background-size: 100% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; }
+.think.is-live .think__title::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-right: 7px;
+                                       border-radius: 50%; background: var(--st-accent); box-shadow: 0 0 0 2px var(--st-accent-tint);
+                                       vertical-align: 1px; }
 .think__body { margin: 6px 0 4px; padding: 2px 0 2px 16px; border-left: 2px solid var(--st-line-strong); color: var(--st-ink-muted);
                font-size: var(--st-fs-md); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; }
 .answer__body:empty { display: none; }
+/* the caret at the end of a streaming answer: solid, so it costs no frames (a blink is 5 tok/s here); the text
+   arriving behind it is what shows the pace */
 .answer__body.is-streaming > :last-child:not(.code):not(.tool)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
   content: ""; display: inline-block; width: 9px; height: 18px; margin-left: 3px; vertical-align: -3px; border-radius: 2px;
-  background: var(--st-accent); animation: pulse 1s ease-in-out infinite; }
+  background: var(--st-accent); }
 .answer__body.is-streaming > ul:last-child::after, .answer__body.is-streaming > ol:last-child::after { display: none; }
 .answer__wait { height: 26px; display: flex; align-items: center; }
+/* the waiting dot: the one heartbeat kept - it only exists before the first token, so it costs the answer nothing */
 .dot-pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--st-ink); animation: pulse 1s ease-in-out infinite; }
 .answer__actions { display: flex; align-items: center; gap: 2px; margin-left: -8px; min-height: 32px; }
 .answer__meta { margin-left: 8px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
