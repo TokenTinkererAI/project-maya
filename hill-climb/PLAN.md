@@ -2303,3 +2303,16 @@ by name`. It is a deliberate self-stop, not a CUDA error: there is no `cudaGetEr
   equality are the evidence.
 - Config md5 `70E0B35550D4F1D332BC84236FE9ECBB` unchanged throughout; no engine binary, no C++ source touched.
 
+
+### Postscript (same day, 16:0x) - the engine is unstable on its own, not only under the dashboard
+- At 16:0x a plain 57-token prompt stalled while **reading the prompt** (`reading the prompt: 57 tokens, 5..11 s so far`)
+  and the engine self-stopped with exit 3 again - no streaming answer, no animated page on the wire at that moment.
+  So the exit-3 deaths are not caused by the dashboard; the dashboard's animation just makes them likelier by slowing
+  every token (and every prompt read) while it runs. VRAM at the edge (7922 of 8192 MiB when busy) is the standing
+  condition.
+- The engine was cold-started again (one normal 16-token request, `done: 16 tokens in 1 s (30.6 tok/s)`); final state
+  below.
+- Render spot-check through the page after the restart (the shipped page, nothing changed): a python fence rendered as
+  one `.code` block with `print('hi')` in its `<pre>`, its Copy button clicked to "Copied", the bullet list rendered 3
+  `<li>`, one `code.inline`, and the answer's tail is `...DONE` with no duplicated token. 24.3 tok/s on the same body
+  (`27 tokens`, 57 prompt tokens read in 1.0 s).
