@@ -2109,3 +2109,90 @@ suite prints `all passed`. No kernel, no other case, no `src/` file touched.
    are not bit-exact by design) - so AT4 (and AT2S, which the config has had set all along) are live on Windows for
    the 8 full layers; the sliding layers pass their window and stay on the baseline kernels by design.
    Deep decode therefore does have the split-attention win on this box - no dead lever.
+
+## THE 13:25 STALL - not reproduced, and the mailbox is not in this build's path (2026-12-01)
+
+The owner's capture (13:25:01) shows a 19-token prompt spending 7.58 s before the first token and an answer that
+decayed 34 -> 20 -> 18 -> 12 -> 8.6 -> 5 -> 2.2 tok/s, with the GPU at 100 pct util, 10 pct memory util, 1920 MHz,
+82.6 W and the engine at ~0.1 core, then a self-clear (35.7 / 37.5 / 37.3 tok/s minutes later, same pid). Every arm
+of the requested repro ran clean here. The one thing the capture's prime suspect needs is missing: **lane parity is
+off on this box**, so `ik2_off.cu`'s mailbox kernel is never launched.
+
+### The window, from `maya-inkling-2-mini.log` (that instance's lines carry no timestamps: order is exact, clock is not)
+| # | what | prompt tokens | cached | first token | tokens | wall | rate |
+|---|---|---|---|---|---|---|---|
+| A (running) | 18 x 16-token turns | 16 | 0 / 16 | 0.266-0.279 (cold) / 0.003 (warm) | 16 | 0.5 | 28.9-31.1 |
+| A | 200-token x4 | 80 | 0 / 16 / 80 / 80 | 0.595 / 0.481 / 0.003 / 0.004 | 200 | 7.5-7.6 | 26.2-26.7 |
+| **start 1** | warm-up 0.7 s | 16 | 0 | 0.281 | 8 | 0.2 | **33.6** |
+| **start 2** | warm-up 0.8 s | 16 | 0 | 0.355 | 70 | 3.5 | **19.8** |
+| **start 3** | warm-up 0.6 s | 19 | 0 | **7.583** | 82 | 37.7 | **2.2** (done: 45 s) |
+| (same pid, after) | recovery | 20 / 20 / 20 | 0 / 20 / 20 | 0.255 / 0.003 / 0.003 | 47 / 33 / 47 | 1.3 / 0.9 / 1.3 | 35.7 / 37.5 / 37.3 |
+
+So: the instance before the restarts was already in the box's *slow* window (26-27 tok/s; the same window read 27.6
+for both binaries when I measured at 02:16), start 1 was faster (33.6), start 2 lost a third (19.8) with a *normal*
+TTFT - the decay was decode-side - and start 3 collapsed (2.2) with the 7.58 s TTFT. The later recovery (37+) is the
+box's fast window; the swing between windows on this box is 26 -> 41 tok/s (45 pct), documented before.
+
+### The mailbox, end to end (`src/ik2/ik2_off.cu`, `src/ik2/ik2_lane.cpp`)
+- Producer, device: `off_lane_plan_kernel` (ik2_off.cu:172-250) allocates `seq = ++cnt->seq` per **visit** (179), writes
+  the job's slots/experts/scales (229-231), `job->n` (232), `ls->seq` (235), then the input rows beside the job
+  (244-245), `__threadfence_system()` (246) and only then the flag `job->seq = seq` (248) - and only when `n_cpu > 0`
+  (243).
+- Consumer, host: `ik2::lane::Server::loop` (ik2_lane.cpp:311-332) polls `job_->seq` against `last`, and `run(seq)`
+  (287-309) computes the experts and writes `done_->seq = seq` after an `atomic_thread_fence(release)` (307-308).
+- Waiter, device: `off_lane_wait_kernel` (ik2_off.cu:360-389): thread 0 spins `while (done->seq != seq)` with
+  `__nanosleep(256)` (355) - on sm_86 a **PCIe read of host memory every ~256 ns**, which is exactly "100 pct util,
+  10 pct memory util, low power" - **bounded at 20 s** (`globaltimer()`, 369), after which it sets `ls->err = 1` and
+  returns. `ls->err` is **written and never read** (no reader in the tree), so a timeout silently leaves the lane's
+  rows unwritten: wrong numbers, not an error.
+- Where the host can advance without the GPU seeing it: the mailbox is a **single slot** (one `job->seq`, one
+  `done->seq`), so a *skipped* seq is possible only if the GPU publishes two jobs before the host polls. That cannot
+  happen for a visit with `n_cpu > 0` - its wait blocks the stream - so the skip case (a following visit with
+  `n_cpu == 0`) always has a waiter that returns immediately. There is no queue and no per-sequence acknowledgement,
+  so the protocol is a strict ping-pong; the only latency term is the host finishing `run()` (bounded by 20 s).
+- **But it is dead code on this box**: `lane_init` refuses ("an expert format the exact lane does not have",
+  ik2_main.cu:7478) and every start prints `lane parity: off`. `IK2_LANE` is unset in the live config, and the auto
+  path (`decode mode: lane parity | A`) is never reached because `lane_init` already returned false. So the capture's
+  spin cannot be `off_lane_wait_kernel` - unless the owner's build differs, and it does not: the same line prints for
+  the swapped binary here.
+
+### Reproduction: all arms clean, nothing to compare
+Same env as the live config (PROMOTE=1, CPU_FRAC=0.5), 19-token prompt, `GEN 80` (raw) or a short chat turn (server):
+| arm | reps | result |
+|---|---|---|
+| (a) 3 raw `--serve` starts back to back, then one 19-token GEN 80 | 3 | TTFT **0.44 / 0.45 / 0.44 s**, 32-39 tok/s flat, no decay (tier 485 slots) |
+| (a') 3 server starts (0.5 s apart, vision encoder included) then one short turn | 3 | TTFT **0.27 s**, 35-41 tok/s flat, no decay |
+| (b) `IK2_PROMOTE=0` | - | **not run**: nothing to compare against, per the brief |
+| (c) `IK2_CPU_FRAC=0` | - | **not run**: same reason |
+| (d) cold start + burst of 6 short turns | 1 x 6 | TTFT 0.36 / 0.05 x5, 31-43 tokens in ~1.1 s each |
+| extra: forced `--cache-gb 1.3` (the capture's 326-slot tier) | 1 | TTFT 0.43 s, 32-37 tok/s flat |
+
+The box is now in its fast window (37-41 tok/s through the server), which is itself a confound: the capture happened
+in the 26-27 window. Even so, the *shape* (a 7.6 s first token, then freezes of up to 11 s between 15-token bursts)
+did not appear at all.
+
+### What the capture's numbers do and do not support
+- They do support a device-side wait: 100 pct util with 82 W and 10 pct memory util is a spin, not arithmetic.
+- They do **not** support the lane mailbox: that path is not launched here, and its spin would be a *uniform* 20 s
+  ceiling, not the observed bursts of 15-18 tokens/s between freezes.
+- The bursts are the clue for the next attempt: a spin that clears would not deliver 15 tokens inside one second
+  immediately after an 11 s freeze; that looks like the *host* being descheduled (the server's SSE/progress thread
+  and the engine's stdin reader share the box with Discord/Opera/Steam, all of which the capture lists) or the GPU
+  being preempted mid-kernel under WDDM. Neither is visible in the counters taken.
+
+### What would catch it next time (no code change made)
+1. `IK2_WATCH=1` on the live config (an existing env key, default off): it times the two host blocking waits - the
+   routing D2H wait (ik2_main.cu:4578) and the CPU lane's wait (5222) - and past `IK2_WATCH_MS` (1500) prints the
+   stall report at ik2_watch.h:69: the visit, layer, position, the last stage launched, and whether each named stream
+   had finished or was still running. That single line would separate "the GPU finished and the host was late" from
+   "a kernel was still running".
+2. The stall-watch capture should also record `nvidia-smi --query-compute-apps=pid,used_memory` (to rule a second GPU
+   client in or out) and the engine's own `IK2_PROF` totals if the CLI path is used.
+3. If it recurs, the fastest discriminator is whether the *engine's* CPU time rises during a freeze: 0.1 core says
+   the host is not computing, so the wait is on the device or on the scheduler.
+
+### Honest notes
+- No fix: there is no reproduced mechanism, and the suspected one is unreachable. Nothing changed in `src/`.
+- The live server was stopped for the repro (the engine needs the VRAM) and is back on the swapped binary with the
+  config unchanged (md5 `fd9d809f8f66d4a820237f60a994a11f`), one engine, `/v1/models` 200; the port-8097 copy is deleted.
+- The reconstruction's clock is inferred from the capture: the log lines of that instance carry no timestamps.
