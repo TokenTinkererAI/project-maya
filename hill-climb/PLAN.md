@@ -2061,3 +2061,51 @@ Instrumentation (an env-gated reseed `IK2_DBG_SEED`, an `IK2_DBG_IDX` dump, and 
 `tests/ik2_kernels_test.cu` and reverted with `git checkout`; the test binary was rebuilt from the clean tree and the
 case is red again, as it should be until the tolerance change is deliberate. `build\Release\maya-ik2.tree.exe` and
 the `.pre-shortpf` backups untouched; 8095 stayed up on the shipped binary throughout (`/v1/models` 200).
+
+## THE SHORT-PROMPT FIX ROLLED OUT (2026-12-01) - and the head geometry that makes the split kernels live
+
+The 16640-key tolerance was fixed as the verdict said, the tree's binary was swapped in, `IK2_PROMOTE=1` was added,
+and the live server now returns tokens for every short prompt that used to kill the 11/28 binary.
+
+### STEP 1 - the test (commit `75d60f0c`, test-only)
+`tests/ik2_kernels_test.cu`, the P=128/raw/nk=16640 case: `mag` is now accumulated the way its 2500-key sibling
+does (`oa += |t|`, `mag = max(mag, oa*v_inv)`) and the bound is
+`unit_kv ? 1e-6 : max(1e-6, 3e-6 * mag * sqrt(nk / 2500))`. Measured for this case: **mag = 13**, sqrt factor 2.58,
+**atol = 1.01e-4**; the case now reports **worst 0.11 of the tolerance** (it was 1.06 of a flat 5e-6) and the whole
+suite prints `all passed`. No kernel, no other case, no `src/` file touched.
+
+### STEP 2 - the rollout
+- `build\Release\maya-ik2.exe` (10,313,728 B, md5 78FE1161…) verified identical to `maya-ik2.pre-shortpf.exe`
+  before the swap, then replaced by `maya-ik2.tree.exe` (10,881,024 B, md5 21398A95…). Both kept.
+- Live config: one key added, `"IK2_PROMOTE": "1"` (2-space indent, after `IK2_AT2S`); backup
+  `maya-inkling-2-mini.json.bak-pre-promote`; 14 env keys now; md5
+  `c4a61e65c6e4170ef62ae32b5d388725` -> **`fd9d809f8f66d4a820237f60a994a11f`**. Nothing else differs (checked with a
+  unified diff: one added line).
+- 8095 restarted detached (`Invoke-CimMethod Win32_Process Create`, `cmd.exe /c ... > live-server-out-7.log`).
+
+### STEP 3 - verification
+1. **The crash is gone.** Raw `--serve` on the swapped binary, live env (PROMOTE=1), the four id sets that killed the
+   old binary each in a *fresh* engine: `[1,2,3]`, `[7,8,9]`, `[1000,2000,3000]`, `[50000,60000,70000]` all `DONE 1 3`;
+   then all nine sets plus `[4,5,6]` etc. through one engine: 13/13 OK, 0 failures. (The 11/28 binary: 4 DEAD.)
+   Through the live server, 6 short user turns - `hi`, `ok`, `yes`, `no`, `42`, `a` - 3 reps each: **18/18 HTTP 200**,
+   16 completion tokens each, non-empty text, 0.52-0.88 s.
+2. **Rate parity, measured same-window (the box is in a slow window right now):** 200-token CLI, live env -
+   shipped 27.59 / 27.67 tok/s, swapped 26.56 / 27.38 / 27.04 (medians 27.63 vs 27.04, **2 pct apart**). Through the
+   live server: engine's own `done:` 26.2 / 26.4 / 26.7 tok/s, streamed med 37.7 ms, **p90 40.7-42.2 ms**.
+   Note on the "~30-32" target: the 11/28 binary itself reads 27.6 tok/s in this window (it read 31.6 an hour ago),
+   so the absolute number is the box's swing, not the rollout; p90 is 1.1 token-times (~41 ms at 27 tok/s, i.e. the
+   loop guard's hold-growth spacing) and not the old 63-100 ms.
+3. **Identity exact, twice:** greedy-40 ids sha `7c90ec2168efe339cd79fde6bb012cf5602f91a6b667098d0af4bacad5c121f8`,
+   `--score` NLL **4.761659** / PPL 116.9398, payload sha `c5451eb300eeb33ea729d6758c7058b451a2085f150d1315fb9cef1f12656ecf`
+   (canonical env `IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`, POP_OUT set, PVSK/XGLOBAL/SCFP16/SC_MB unset).
+4. `ik2_kernels_test` (rebuilt from the fixed test): **all passed**, the case at 0.11 of its bound; `/v1/models` 200,
+   exactly one engine, only 8095 listening, config md5 as above.
+5. **Head geometry (the record the owner asked for): H = 24, Hkv = 8, R = H/Hkv = 3** - from the GGUF
+   (`inkling2.attention.head_count = 24`, `head_count_kv = 8`, for all 48 layers; `sliding_window_pattern` is five
+   sliding then one full, so 8 of the 48 layers are full). **R = 3 <= kSpHeadMax = 4, so the split kernels DO dispatch
+   on this box** - the earlier "R = 6 here" was the *test's* synthetic H=48, not the model, and is corrected here.
+   Proof beyond the guard: with `IK2_AT4=1` the engine prints "attention: the full layers' decode split, a lane a key
+   (IK2_AT4), nk >= 1024" at load, and at nk=20,600 a `--gen 40` run differs from the `IK2_AT4=0` run (the kernels
+   are not bit-exact by design) - so AT4 (and AT2S, which the config has had set all along) are live on Windows for
+   the 8 full layers; the sliding layers pass their window and stay on the baseline kernels by design.
+   Deep decode therefore does have the split-attention win on this box - no dead lever.
