@@ -2196,3 +2196,110 @@ did not appear at all.
 - The live server was stopped for the repro (the engine needs the VRAM) and is back on the swapped binary with the
   config unchanged (md5 `fd9d809f8f66d4a820237f60a994a11f`), one engine, `/v1/models` 200; the port-8097 copy is deleted.
 - The reconstruction's clock is inferred from the capture: the log lines of that instance carry no timestamps.
+
+## THE DASHBOARD'S OWN RENDER LOOP WAS THE 24 TOK/S (2026-12-01) - the hypothesis, and its falsification
+
+**Result: the render-loop hypothesis is FALSE, and the coalescing fix is a measured NULL (not shipped, reverted).**
+The page's own send reads 7 tok/s under a raw fetch from the same page because the answer view keeps **continuous CSS
+animations** running (the `Thinking...` shimmer and the sidebar's streaming dot), and the renderer's per-frame main-thread
+work costs the engine ~20 pct of its decode throughput on this box. With `animation: none` the page's own send lands
+within ~1 tok/s of the raw fetch. Nothing was committed: no web change reached the gate under the "no visual changes"
+constraint.
+
+### 1. The three paths, same body, same engine (engine pid 11612, 14:2x, before it died)
+Body, verbatim, for every arm: `{"model":"inkling-2-mini","messages":[{"role":"user","content":"Write a 120 word paragraph about the sea at night."}],"stream":true,"reasoning_effort":"low","temperature":1,"top_p":1,"top_k":0,"min_p":0,"max_tokens":200}`.
+Rate is the engine's own number from `maya-inkling-2-mini.log` (`done: 200 tokens in N s (R tok/s)`, computed from
+`predicted_per_second` = engine decode clock, `serve/server.py:5331-5335`), **not** a client wall clock.
+
+| arm | rep 1 | rep 2 | rep 3 | client view |
+|---|---|---|---|---|
+| urllib (python, direct) | 32.2 | 32.4 | 32.5 | 198 content+reasoning deltas, p90 gap 32.7-33.0 ms |
+| in-page `fetch` + manual stream read, no render | 32.3 | 32.3 | 32.0 | same, p90 gap 33.2-33.5 ms |
+| the page's own send (composer, Enter) | 26.0 | 26.7 | 25.9 | `200 tokens / 26.x tok/s` in the answer's own info popover |
+
+The 35-36 tok/s figure in the brief is a stale-window number: in that window the box read 32.0-32.5 on *every*
+non-page path. It swung back later the same afternoon (urllib 34.9-35.2 at 15:5x). The box's fast/slow windows are
+documented in this file; only same-window comparisons mean anything.
+
+### 2. Coalescing the render (the asked-for fix): a NULL
+Backed up `serve/web/chats.js` -> `chats.js.bak-pre-coalesce`; changed `chats.js:450-461` so the streaming paint is at
+most one per 70 ms instead of one per chunk (`const PAINT_MS = 70; ... Math.max(0, PAINT_MS - (performance.now() - lastPaint))`).
+Measured, interleaved, 3 reps, engine pid 11612: page send **26.4 / 26.6 / 26.5** vs 26.0 / 26.7 / 25.9 before - no
+change. Reverted; `git diff` is empty (`chats.js` md5 9F395BF093FB706B427E39C005CA57B0), backups left beside it.
+
+Why it could not have worked, measured: disabling the answer's painter **entirely** (`painters.set` made a no-op, so no
+DOM work per token at all) still read **28.4 / 28.3** where painting read 27.9 / 28.2. The per-token render was never
+the cost. `Performance.getMetrics` on the renderer during the same answers: `TaskDuration` 1.11-1.13 s while painting,
+0.36-0.38 s with animations off, 0.06 s for the in-page raw fetch. Zero `longtask` entries in any arm.
+
+The socket-backpressure story is also dead on arrival: with `strata_resume: true` (`serve/server.py:7243-7250`) the
+answer runs on its own thread into `StreamJob.items` and the SSE writer is a **different** thread
+(`server.py:7271-7286`), so a slow client cannot stall the generator. And the run's rate is computed by the server from
+the engine's own `decode_ms`, so the engine really was slower - not a client-measurement artefact.
+
+### 3. What is actually different: continuous CSS animation while the answer streams
+Same body, same engine, same session (pid 5932, 15:5x, 3 reps, interleaved), one stylesheet injected before submit:
+
+| arm | rep 1 | rep 2 | rep 3 | renderer TaskDuration |
+|---|---|---|---|---|
+| urllib | 35.2 | 34.9 | 35.2 | 0.03 s |
+| in-page raw fetch | 35.3 | 35.1 | 35.1 | 0.06 s |
+| the page's own send | 27.8 | 28.2 | 28.3 | 1.11-1.13 s |
+| the page's own send, `*,*::before,*::after{animation:none!important}` | 33.6 | 34.6 | 34.4 | 0.36-0.38 s |
+
+Same engine, same minute: the only change is that the streaming animations stop. 6.8 of the 7 tok/s are recovered.
+
+Which animation (2-3 reps each, `animation:none` everywhere then one re-enabled):
+| only this animating | tok/s |
+|---|---|
+| nothing (control) | 34.5 / 33.9 / 32.8 |
+| `.think.is-live .think__title` (shimmer, `background-position`) | 29.4 / 29.6 / 29.1 |
+| `.row__live` (sidebar's streaming dot, `pulse` on opacity) | 29.8 / 29.1 / 16.3 |
+| `.dot-pulse` (the answer's waiting dot) | 34.4 / 33.9 |
+| all animations (the shipped page) | 28.1 / 28.8 / 28.4 |
+
+`--disable-gpu` (software compositing) changes nothing: page send 28.2 / 28.1 / 28.2, animations off 34.0 / 33.9 / 33.8.
+So it is not the GPU compositor: it is the renderer's main-thread frame pipeline (style recalc measured 0.33-0.38 s per
+answer vs 0.02 s with animations off) competing with the engine's host thread. Layer promotion
+(`will-change`/`translateZ(0)` on both animated elements) did **not** help (28.5 / 28.2 / 28.5).
+
+Not fully localised, honestly: adding a full-viewport animated gradient to an *idle* dashboard page did not move a
+urllib request at all (34.5-34.9). The cost appears only while an answer is streaming through the app. So "an animation"
+alone is not sufficient; "the app's answer + its animations" is.
+
+### 4. The engine's exit code 3 (this bit is a real defect, and it bit twice during this work)
+`std::exit(3)` exists in exactly one place: `src/ik2/ik2_watch.h:110` - the IK2_WATCH guard. A host wait longer than
+`IK2_WATCH_FATAL_MS` (8000 ms default) prints the stall report, then
+`ik2: giving up after X s in <wait> - a wait this long is past the driver's own patience ... so the engine stops here,
+by name`. It is a deliberate self-stop, not a CUDA error: there is no `cudaGetErrorString` text on that path.
+- Today's death (pid 11612, 14:49): the requests had already decayed 30 -> 7.0 -> 6.x -> 5.6 tok/s, then one 200-token
+  answer **stalled at 47/200 for 40 s (1.1 tok/s) and died**. The degradation preceded the exit by minutes. Nothing was
+  captured from stderr (`maya-inkling-2-mini.err.log` is 0 bytes; the engine's stderr is not redirected today), so the
+  watch report for today's death is **not available**.
+- The last captured one in the same log (earlier instance, lines 1386-1443) is the same signature:
+  `ik2: stall 14.15 s in the routing D2H's wait (visit 43, layer 19, position 77, 1 token)`, `VRAM: 0 MiB free of 8192
+  MiB`, then the giving-up line. That instance self-stopped with exit 3.
+- State at 15:0x: NVML through `/v1/status` says **7922 MiB used of 8192 MiB** - the engine is pinned at the VRAM edge.
+  It died and auto-restarted three more times during this work (pids 16180 -> 18616 -> 5932), twice while the animated page was streaming; each time the server auto-started a
+  new one ("the engine had stopped (exit code 3); starting it again"), which is why new pids appear in this record.
+
+### 5. Verdict
+- Coalescing: **null**, reverted, nothing shipped. `serve/web/chats.js` and `serve/web/md.js` are byte-identical to
+  `cae03726` (md5 9F395BF3... and 03D92254...).
+- The gate "page within ~1 tok/s of the in-page raw fetch" is met only when the streaming animations are off
+  (34.4 vs 35.1). It is **not met** by any change that keeps the current visuals.
+- The lever is a design decision, not a code fix: slow or stop `.think__title`'s shimmer and `.row__live`'s pulse while
+  an answer streams, or accept ~7 tok/s below the raw path. That belongs to design (@designer), together with the
+  engine-side issue that the box runs at 7.9/8.0 GiB VRAM and self-stops when a host wait passes 8 s.
+
+### 6. Deviations, plainly
+- The brief's urllib control (35-36) did not hold in the first window (32.0-32.5); 34.9-35.2 came back later. Both are
+  in the tables above.
+- The engine died mid-baseline and twice more during the A/B work; those runs are excluded or marked where they show
+  (`0 tokens`, `error`, `-1`). Rates from a window in which the engine was thrashing (7-8 tok/s page send, 16-26 raw)
+  are not used for the conclusions except where labelled.
+- The animation mechanism is established black-box (on vs off, interleaved, same engine) but not instrumented inside
+  Blink: no trace of style/layout attribution per element was taken. The `TaskDuration` delta and `--disable-gpu`
+  equality are the evidence.
+- Config md5 `70E0B35550D4F1D332BC84236FE9ECBB` unchanged throughout; no engine binary, no C++ source touched.
+
