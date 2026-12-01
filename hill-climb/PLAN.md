@@ -2408,3 +2408,108 @@ the default, as instructed.
   reproduced the very failure under study), once for the final restart. The page was down for the identity runs only.
 - The page send could not be measured in the same style as the fetch arms (no chunk observer in that harness); its
   rate is the engine's own line, as everywhere in this file.
+
+
+## THE STREAMING INDICATORS ARE STATIC NOW - the 7 tok/s was the animation timeline, not the paint (2026-12-01, design)
+
+**Result: SHIPPED.** `serve/web/app.css` only, commit `087eb0fa` (md5 `4520C17A...` -> `4BFAEF14...`), backup
+`app.css.bak-pre-anim`. The page's own send now reads **33.0-33.3 tok/s** where it read 26-28, and sits within ~1 tok/s
+of a raw fetch from the same page taken in the same session. Renderer `TaskDuration` **1.11-1.15 s -> 0.34-0.36 s**.
+Zero `longtask` entries. No markup, no class toggle, nothing in `chats.js`.
+
+### 1. What the previous A/B had not shown: ANY running animation costs ~5 tok/s, whatever it is
+The section above left "`.dot-pulse` is free (34.4 / 33.9)" standing. That reading is an artefact of the 200-token body
+used for every arm: the model spends **all 200 tokens reasoning**, so `.answer__wait` (the only `.dot-pulse` on the
+page) is replaced at the first token, ~0.3 s in, and that arm measured almost nothing. What actually matters is not
+the property, the size, or whether Blink can composite it - it is that an animation is *running*:
+
+| everything static except ... | tok/s | renderer TaskDuration |
+|---|---|---|
+| nothing (shipped page) | 26.5 / 28.5 | 1.15 / 1.01 s |
+| `animation: none` everywhere (the ceiling) | 32.9 / 33.4 | 0.32 / 0.34 s |
+| a **5 px** halo dot pulsing on the `Thinking…` row (`opacity`) | 28.2 / 28.5 | 0.38 / 0.37 s |
+| the sidebar dot breathing by `transform: scale` (composited, repaints nothing) | 29.3 / 28.4 | 0.41 / 0.42 s |
+| title static, sidebar dot still pulsing | 28.9 | 0.38 s |
+| sidebar dot static, title still shimmering | 30.0 | 0.83 s |
+| a **`steps(1)`** caret blink, 1 Hz, on a *content* stream | 29.4 / 30.3 | 0.45 / 0.38 s |
+| the same content stream, everything static | 34.7 / 34.9 | 0.29 / 0.33 s |
+| the same content stream, `animation: none` | 34.9 / 34.7 | 0.28 / 0.22 s |
+
+Two things follow, and they are the whole design brief:
+- **"Stepped" buys nothing.** A `steps()` blink still runs the timeline, so the frame loop still runs.
+- It is **not paint volume**: those arms keep `TaskDuration` at 0.38-0.45 s (near the static 0.32-0.35 s) while
+  losing 4-5 tok/s. The renderer's frame *production* competes with the engine's host thread; the painting is
+  incidental. That closes the one open question in the section above ("not fully localised"), and it means the only
+  lever that works is: no animation while an answer is in flight.
+
+### 2. The design - what moves, and what is a halo
+Four rules, all in `app.css`; the affected surface is three indicators:
+
+- **`.row__live`** (the sidebar's writing chat): was a 7 px dot with `animation: pulse 1.2s`. Now the same accent dot
+  with the 2 px `--st-accent-tint` halo that `.status--accent` already uses. A halo reads as "live" where a bare dot
+  reads as "unread"; it is the app's own device for an active thing, so nothing new entered the visual language.
+- **`.think.is-live .think__title`** (`Thinking…`): the shimmer's own gradient, frozen - `muted -> ink -> muted` at
+  `background-size: 100%`, i.e. the frame the sweep would be showing anyway, held still - with a 5 px halo dot set
+  before the label: **`● Thinking…  ⌄`**, the status-card's own dot-then-label order.
+- **`.answer__body.is-streaming > …::after`** (the caret): solid accent bar instead of a 1 s blink. The text arriving
+  behind it is what shows the pace, and it now moves every token instead of every frame.
+- **kept: `.dot-pulse`** in `.answer__wait`. This is the one animation left on the page, and it exists only **before the
+  first token** - the only moment when nothing else is moving and the question "is it alive?" is genuinely open. It is
+  gone by ~0.3 s, so it costs the answer nothing (its arm in §1 confirms it).
+
+So the model's liveness is carried by: the halo dot before `Thinking…`, the reasoning text pouring into the open
+panel, the halo dot beside the writing chat in the sidebar, the composer's `Thinking · Low` chip and stop button, and
+- for a plain answer - the solid caret at the end of the text. Nothing on the page looks dead; nothing on the page is
+producing frames.
+
+### 3. The gate: three paths, one session, 3 reps
+Same body as every other measurement in this file (200 max tokens, `reasoning_effort: low`), rates read from the
+engine's own `done:` line, `/web` cache disabled, one Chrome, one minute:
+
+| arm | rep 1 | rep 2 | rep 3 | renderer TaskDuration |
+|---|---|---|---|---|
+| urllib (python, direct) | 34.2 | 33.1 | 33.5 | 0.02-0.06 s |
+| in-page `fetch` + manual read, no render | 33.6 | 33.7 | 33.6 | 0.07 s |
+| **the page's own send (shipped)** | **32.6** | **33.0** | **33.0** | **0.34-0.36 s** |
+
+Zero `longtask` entries in all three arms, all three reps. The page is 0.6-1.0 tok/s off the raw fetch; the residue is
+the app's own DOM work for 200 tokens (`TaskDuration` 0.34 vs 0.07 s), which the coalescing experiment already showed
+cannot be moved (reverting the paint to one per 70 ms changed nothing) and which is far less than the 7 tok/s asked for.
+
+A second session, taken as the box decayed mid-run (so it is a slow window, not a repeat): urllib 33.4 / 29.1 / 32.6,
+raw fetch 30.9 / 31.3 / 32.9, page send 29.9 / **31.3** / 31.9 - the page tracks the raw fetch within 0-1.4 tok/s in
+every rep, which is the property that matters; the absolute number is the box's.
+
+### 4. Spot-check through the page, after a cold start
+- **Mid-stream, reasoning** (`Thinking…` live): halo dot, then a light `Thinking…`, its chevron, and the reasoning text
+  arriving in the indented panel; the sidebar row for this chat carries the halo dot; the composer reads
+  `Thinking · Low` with the stop button. Screenshot `shots\1-mid-thinking.png`; a 4x crop of the row is
+  `shots\7-zoom-live-title.png` - the frozen sweep reads bright across `Thinking` and dims through the ellipsis, which
+  is exactly where the sweep would have been.
+- **Mid-stream, plain prose** (no reasoning): the solid accent caret sits at the end of the last line, in line with
+  the text baseline. `shots\3-mid-prose.png`.
+- **After completion**: title becomes `Thought for 5.9 s`, halos and caret gone, `200 tokens / 33.9 tok/s` behind the
+  info button. `shots\2-after-thinking.png`.
+- **Render**: one `.code` block, `print('hi')` in its `<pre>`, its Copy clicked to **"Copied"**, three `<li>`, one
+  `code.inline`, tail `…DONE`, no duplicated trailing token. `shots\6-after-rich.png`.
+- **Light theme** (`data-theme="light"`, violet scheme): halo and frozen sweep both read; nothing washed out.
+  `shots\8-light-mid-thinking.png`, `shots\9-light-zoom.png`.
+
+### 5. Notes and deviations
+- The 8095 server process **died mid-measurement** (16:1x: `/v1/status` unreachable, its engine with it, nothing in its
+  log). One arm of the first pass was lost to it; the box was restarted detached from `run-maya-inkling-2-mini.bat`
+  (log `hill-climb\live-server-out-9.log` was not written by the redirect - the server's own stdout went to the bat's
+  console instead, so that file does not exist) and every number reported above is from after the restart.
+- The harness is `%TEMP%\opencode\anims2\` (`variants.py` for the isolation matrix, `content.py` for the content-stream
+  arms, `final.py` for the three-path gate with longtask counting, `shots.py` for the screenshots). It carries its own
+  `cdp.py` on port **9311**: 9247 is held by the NordVPN service on this box, and attaching to it is what made the first
+  attempt fail with "Inspected target navigated or closed" / `chrome-error://chromewebdata`.
+- The earlier section's "`.dot-pulse` is free" line is superseded by §1, not contradicted: the element is free only
+  because it is short-lived.
+- Config untouched by this work. It currently reads md5 `B745DBD467556E262B009AE45C0A1BE8` (another session's
+  `IK2_ROOM_MB 64 -> 512`, commit `d1319e30`), and no engine binary, C++ source or Python file was changed here.
+  `chats.js` md5 is still `9F395BF093FB706B427E39C005CA57B0` and `md.js` still `03D922544A8EBDA1FC9A2A21C942F131`;
+  `chats.js.bak-pre-coalesce` was left exactly as it was.
+- Not done, deliberately: a blink restored by a JS `setInterval` that toggles a class 2x/s would cost ~0.1 tok/s
+  (no running animation between toggles) and give the caret its heartbeat back - but it needs a timer in
+  `chat-view.js`, which is outside the CSS-only remit this was given. Worth it only if the owner misses the blink.
