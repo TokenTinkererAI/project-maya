@@ -1982,3 +1982,82 @@ this box has (36.2 shipped / 36.3 tree) - a 40k prompt is not on the box; the pa
 The live HTTP path is not exposed to this: the chat template makes a `"hi"` message a 16-token prompt (measured, 6
 events, 0.47 s). The death needs a raw `GEN 1..3` client (a health check that sends ids, or the CLI) - the CLI does
 reproduce it.
+
+## THE AT4 KERNEL CHECK - verdict: the test is too strict for the raw long-nk case (2026-12-01)
+
+The red check is `attn_decode_fp8 P=128 raw (nk=16640)`, 1 of 6144 values. **Verdict (ii): no defect - the
+arithmetic is right and the absolute bound does not belong to this case.** The case never touched AT4 in the first
+place (see below), so last round's "attributed to c4c2fa19 (AT4)" was wrong and is retracted here.
+
+### The failing value, all four numbers
+`i = 303` -> **head 2, dim 47** (D = 128), H = 48, KV = 8, nk = 16640, kv_cap = 0 (full), qpos = nk-1:
+| | value |
+|---|---|
+| pre-AT4 kernel (`attn_split_kernel`, the only one that can run this shape) | **0.000483899901** |
+| AT2S / AT4 result | **identical, 0.000483899901** - not dispatched: R = H/Hkv = **6** > `kSpHeadMax = 4` (ik2_kernels.cu:5139, guard at 8483/8505), so `IK2_AT2S=1` and `IK2_AT4=1` change nothing (verified: the three arms print the same digits) |
+| double-precision reference | **0.000489313929** |
+| absolute error | **5.41e-06** (tolerance 5e-6 + 2e-4|want| = 5.1e-06) |
+
+The same head's other dims: d=44 4.6268568 / 4.62686831 (err 1.2e-5), d=45 0.466264665 / 0.466262626 (2.0e-6),
+d=46 0.0198154077 / 0.0198153788 (2.9e-8), d=48 0.706691742 / 0.706690393 (1.3e-6), d=50 -4.53961515 / -4.53962823
+(1.3e-5). So the error is **1e-6..1.3e-5 absolute across the head while the values span 0.02..4.6** - uniform in
+absolute terms, which is what an fp32 accumulation floor looks like. Dim 47 is a *cancelled* result: its 4.9e-4 is
+four orders below the head's |o|max 4.63 (the weighted sum of ~1,300 non-negligible keys, top three weights
+0.635 / 0.288 / 0.064, of terms up to ~14 after v_inv).
+
+### Why it is noise, in arithmetic
+- A plausible all-fp32 evaluation of the same head (float score dot, float exps, float PV in key order) gives
+  **4.27186e-04** at dim 47 - 1.2e-5 from the reference, and up to **4.8e-3** over the head. A different fp32 order
+  (32-key blocks) gives 4.27214e-04. So *float ordering alone* moves this head by 1e-5..5e-3, i.e. 2-900x the 5.4e-6
+  the test flags; the kernel is inside that envelope with room (it is in fact closer to the double reference than a
+  naive float ordering is).
+- Draw dependence: reseeding the case (the test's RNG is one global stream, so any test added before it changes the
+  draw) gives, over 10 seeds: 9 pass at 0.24-0.69 of the 5e-6 bound, 1 fails at 1.06. The failing index moves
+  (303, then 4093 on another draw - also a cancelled dim, 9.1e-5). No fixed index, no warp/block-boundary/dim
+  pattern, no sign bias: not a defect signature.
+- The shipped 11/28 test binary "all passed" this same case **because its draw differed**, not because the kernel
+  changed - the case sits downstream of other tests' RNG consumption.
+
+### What the siblings assert (tests/ik2_kernels_test.cu)
+| case | R | nk | rtol / atol | result |
+|---|---|---|---|---|
+| attn_decode_fp8 linear 2500 / ring 1056 | 3 | 2500 / 1056 | 2e-4 / **max(1e-6, 3e-6 * mag)** | passes |
+| attn_multi_fp8 ring 1056 | 3 | 1056 | 1e-4 / 1e-6 | passes |
+| AT4 cases (f16 and fp8, 2500/5000/ring) | 1..4 | 2500/5000 | 2e-4 / 1e-6 | worst 0.01 |
+| **P=128 raw, nk=16640** | 6 | 16640 | 2e-4 / **5e-6 flat** | **1.06** |
+| P=128 unit, nk=16640 | 6 | 16640 | 2e-4 / 1e-6 | 0.12 |
+
+The tolerance is `|got - want| <= atol + rtol*|want|` (test line 85), so 5e-6 is a flat **absolute** bound (at
+|want| = 4.9e-4 the rtol term adds 1e-7, nothing). The sibling at line 2689 is the documented precedent for exactly
+this hazard: it computes `mag`, "the largest sum of |terms| of an output", and its comment states the reason -
+"V spans E4M3's whole range, so an output is terms up to ~448 that cancel - F32 rounds each at ~6e-8, over up to
+2500 of them ~sqrt(2500) x 6e-8: the absolute part follows the terms' size, 3e-6 of it" - then asserts
+`max(1e-6, 3e-6 * mag)`. The 16640 case was added later with a flat 5e-6 and no such rationale (the only comment
+there explains the unit-scaled *inputs*, not the bound). So it is the one case that is stricter than its sibling
+and it is stricter without a documented reason.
+
+### The justified value
+For this case `mag` = **13** (largest sum of |terms| over its 6144 outputs), so the sibling's own rule gives
+`3e-6 * mag = 3.9e-5`; with the sqrt(nk) factor the comment describes for a longer nk, `3e-6 * mag *
+sqrt(16640/2500) = 1.0e-4`. With the sqrt-scaled value applied (magnitude computed, not guessed) the case passes at
+**0.04-0.11 of the tolerance on 10 of 10 draws** and at 0.11 on the default draw (`all passed` for the whole
+suite). A real defect still fails by 4-5 orders: a wrong key/index moves an output by O(|o|) = 0.1..4.6, i.e.
+~1,000-45,000x the 1e-4 bound.
+
+### Recommended next action (not applied - this round's deliverable is the verdict)
+1. ~30 min, test-only: in the nk=16640 case, add the sibling's `mag` accumulation (the two lines `oa += |t|` /
+   `mag = max(mag, oa*v_inv)`) and pass
+   `unit_kv ? 1e-6 : std::max(1e-6, 3e-6 * mag * std::sqrt(nk / 2500.0))`.
+   Rebuild, `ik2_kernels_test` -> all passed (measured above).
+2. Then the rollout that was blocked: `build\Release\maya-ik2.exe` <- `maya-ik2.tree.exe`, and
+   `"IK2_PROMOTE": "1"` in the live config (backup `.bak-pre-shortpf`). Identity and rate were proven equal last
+   round (ids sha `7c90ec21…`, NLL 4.761659, payload `c5451eb3…`; 31.2 vs 31.6 tok/s, 36.3 vs 36.2 ms at 20.6k).
+3. Do not "fix" the kernel for this: there is nothing to fix. If someone insists on keeping 5e-6, the only honest
+   alternative is to make the case's V values unit-scaled (as its `unit_kv` twin does) instead of raw fp8's full
+   range - which would delete the case's purpose (it exists to exercise the raw path).
+
+### Method / cleanup
+Instrumentation (an env-gated reseed `IK2_DBG_SEED`, an `IK2_DBG_IDX` dump, and the `mag` experiment) was added to
+`tests/ik2_kernels_test.cu` and reverted with `git checkout`; the test binary was rebuilt from the clean tree and the
+case is red again, as it should be until the tolerance change is deliberate. `build\Release\maya-ik2.tree.exe` and
+the `.pre-shortpf` backups untouched; 8095 stayed up on the shipped binary throughout (`/v1/models` 200).
