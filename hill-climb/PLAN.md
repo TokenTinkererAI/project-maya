@@ -3039,3 +3039,36 @@ Per-byte, with the traffic each group actually moves:
 **What the table says.** At the shallow token the two largest rows are the ones already known to be at their limits — the experts (7.78 ms at 207 GB/s, instruction-bound: the EXPC round showed a 20.6 pct instruction cut converts at exactly its issue share and nothing more, and the access pattern alone sustains 421 GB/s) and the projection GEMVs (~3.5 ms of the 6.33 at ~260 GB/s, which is the practical ceiling for a strided q8 GEMV). **The largest cost in the table that is not at any roofline is routing: 3.13 ms a token, 65 us a visit, for a round trip whose payload is about a kilobyte** — it is a host dependency, not work, and it is 11 pct of the shallow token. At the 54k prompt the picture changes completely: **attention is 9.43 ms (25.4 pct), the largest single row, at ~103 GB/s against the 421 GB/s the same access pattern reaches in isolation, and it grows ~0.18 ms per 1,000 tokens** (2.1 ms at 65 ids, 9.4 at 54k) — so at the owner's 100k prompts it is ~18 ms and nothing else is close. If one project is to be picked: the attention's 4x gap to its own pattern is the only large row that is both off a roofline and growing, and routing is the cheapest 3 ms in the table if the round trip can be moved to the device.
 
 *Method note for the next round:* the first cut of this instrument recorded its events on stream 0 while the kernels run on `g_s`, which reported 46.7 ms of groups against a 35.9 ms wall and would have been read as a finding. Two things catch that: the head's calibration check (it read 2.16 against a known 2.2-2.4, only by luck of the gap structure) and the sum exceeding the wall. Check both before believing a column.
+
+#### AT4 on Windows: the decode attention the box never ran
+
+`IK2_AT4` is in the tree (`attn_split_at4_kernel`, merged `c4c2fa19`) and enabled on the lab, but the Windows config names only `IK2_AT2S`, so this box had never run it at decode. Measured here: it fires, and it is **1.35 ms slower**, not faster.
+
+**1. The guard, proven rather than assumed.** `attn_split_launch` (`ik2_kernels.cu:8483-8504`) takes AT4 only on `!kv4 && !kv4k && at4_on() && H % Hkv == 0 && R in [1, kSpHeadMax=4] && d_rel <= kSpDRelMax=32 && window >= (1<<30) && nk >= 1024`. With the live geometry H=24, Hkv=8, d_rel=16 that reduces to "a full layer at nk >= 1024", and a temporary print in the branch reports what actually launched:
+
+```
+attention: the full layers' decode split, a lane a key (IK2_AT4), nk >= 1024
+at4: LAUNCHED attn_split_at4_kernel<KV,3> H 24 Hkv 8 R 3 nk 54001 P 128 nq 1
+```
+
+At the 65-id prompt it cannot fire at all (nk = 65 < 1024), which is why the shallow A/B is a no-op, and is itself a check on the guard.
+
+**2. Wall, same window, rotated and interleaved.**
+
+| | OFF | ON | Δ |
+|---|---|---|---|
+| shallow, 65 ids, 255 tokens, 6 rounds | 36.53 tok/s median (27.38 ms) | 36.58 (27.34 ms) | +0.14 pct — noise, and AT4 is not reached |
+| **deep, 54k, 127 tokens, 3 v 3** | 28.36 tok/s median (**35.26 ms**) | 27.37 (**36.54 ms**) | **+1.28 ms, +3.6 pct slower** |
+
+**3. Attention itself, instrumented (`IK2_ATTPROF`, one ring round the prep+decode+gate_mul block, one visit in eight sampled, offset rotating, drained at exit), both arms inside one window at 54k:**
+
+| arm | ms a call | **attention ms/token** | wall | GB/s |
+|---|---|---|---|---|
+| AT4 OFF | 0.1968 | **9.44** | 36.39 ms | 103 |
+| AT4 ON | 0.2248 | **10.79** | 37.11 ms | 90 |
+
+Bytes are 473k keys a token x 2 (K and V) x 8 KV heads x 128 dims x 1 B (fp8) = **969 MB**, from the sampled key count the instrument reports (6,386,808 over 642 calls, scaled by 8). So AT4 is 14 pct slower on the term it was written for, and 13 GB/s worse on the rate. The likely cause is the split count it is handed: `P = 128` at nk = 54k (the caller reuses `attn_decode_mma_blocks`' figure), so each of the 1024 blocks reduces only 422 keys and the partials reduction is paid 128 ways; the lab's 3.26x was measured at its own geometry. That is an inference — P was not varied here, because the round's brief was to measure the kernel as dispatched.
+
+**4. Numerics — it is not bit-exact, and it does not need to be.** `--score --chunk 1` over 4,199 positions (4,200 ids, so nk passes 1024 and AT4 really runs): **NLL 2.189619 OFF against 2.190020 ON, +0.0004** — two orders inside the +0.02 stop. mean |dlp| 0.049, max |dlp| 2.15 (one outlier position), **0 argmax flips in 4,199**, and the 31-token greedy stream at 54k is **identical** token for token. The 31-position gate cannot see AT4 at all (nk=32 < 1024) and returns 4.761659 in both arms — that agreement is not evidence about AT4, and is reported only so it is not mistaken for one.
+
+**Verdict: do not enable `IK2_AT4` on this box.** It is **+1.35 ms of attention and +0.7 to +1.3 ms of wall at 54k (3.6 pct slower)**, for numerics that are neutral (NLL +0.0004, 0 flips of 4,199) — a slowdown with nothing bought. The config is left unset, as instructed. If AT4 is ever revisited here, the experiment to run is P: the kernel is being handed 128 splits for a 422-key reduction each, and the one thing the lab's win proves is that the shape can work at a different geometry.
