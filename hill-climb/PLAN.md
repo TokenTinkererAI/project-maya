@@ -2513,3 +2513,118 @@ every rep, which is the property that matters; the absolute number is the box's.
 - Not done, deliberately: a blink restored by a JS `setInterval` that toggles a class 2x/s would cost ~0.1 tok/s
   (no running animation between toggles) and give the caret its heartbeat back - but it needs a timer in
   `chat-view.js`, which is outside the CSS-only remit this was given. Worth it only if the owner misses the blink.
+
+---
+
+## lm_head vocab subset: what it would buy here (2026-12-02)
+
+Scoping only: no feature work, no engine change kept. Question was whether pruning the LM head to a vocab subset
+buys >= ~3 ms/token (the level that would justify 3-5 days).
+
+### 1. The head's share of a decode step
+
+**nsys did not work on this box** and the fallback (method 2) was used. Both installed Nsight Systems builds
+(`2025.1.3`, `2026.1.3`, `C:\Program Files\NVIDIA Corporation\Nsight Systems *\target-windows-x64\nsys.exe`, not on
+PATH) inject successfully (`Common injection library initialized successfully`) but collect **no CUDA events**:
+`nsys profile --trace=cuda --cuda-graph-trace=node ... -- maya-ik2.exe` then
+`nsys stats --report cuda_gpu_kern_sum` prints `SKIPPED: ... does not contain CUDA kernel data` and the report's
+diagnostics table reads `No CUDA events collected. Does any process use CUDA?`. Both `--cuda-graph-trace=graph` and
+`node` were tried; the exported `.sqlite` contains zero CUPTI tables. Exit codes: `nsys profile` 1, `nsys stats`
+"SKIPPED". So the per-kernel table below is **head + total only**; expert, attention and dense kernels are not broken
+out (that is the gap nsys would have filled).
+
+Temporary instrument: one `cudaEvent` pair around the head's GEMV inside `mv1()` when `N > 16384` (the only matrix that
+size is the output head), gated by `IK2_HEADPROF=1`; events recorded per token, read once in an `atexit` handler, so
+there is no stream sync in the hot loop. It needs `IK2_GRAPH=0` (an event inside a captured graph is a graph node, not a
+per-replay measure). Reverted afterwards; `build\Release\maya-ik2.exe` rebuilt to its 10,881,024-byte size and
+`git status -- src` is empty.
+
+Kernel actually launched at the shipped settings: `IK2_HEADQ` and `IK2_HEADGEMV` are both unset, so `mv_blocks()`
+takes its last branch for `N = 201024 > 16384` -> **`launch_mv_blocks<8, 2>` (`mv_blocks_kernel<8, 2>`)**,
+`(201024+15)/16 = 12564` blocks of 256 threads. Not `mv_blocks_q5k_head_kernel` (that one is `IK2_HEADQ=1` only).
+
+| depth | per-token total | head ms | head pct | residue ms |
+|---|---|---|---|---|
+| shallow, 65-id prompt (`labport\gate65.txt`), `--gen 256`, run A | 32.2 (31.05 tok/s) | **3.292** (max 12.851) | 10.2% | 28.9 |
+| shallow, same, run B | 29.7 (33.64 tok/s) | **2.291** (max 4.151) | 7.7% | 27.4 |
+| deep, 54,000 ids, `--gen 64` | 37.2 (26.86 tok/s) | **2.155** (max 3.471) | 5.8% | 35.1 |
+
+- The deep prompt is `C:\Users\Nico\AppData\Local\Temp\opencode\deep54k.txt`, built as comma-joined ids from the first
+  54,000 of `hill-climb\needle-100k-ids.txt` (102,020 ids); `labport\deep20600.txt` is only 20,600 ids and is already
+  comma-joined (it is *not* text to be tokenised - its first fields are ids). Prefill: 54,000 tokens in 78.39 s
+  (688.9 tok/s), 424.1 GiB copied.
+- Head ms varies 2.16-3.29 across runs at identical work (memory-bound; clocks/thermals after a long prefill). The
+  historical comment at the call site claims 6.82 ms for `mv_blocks_kernel<8,2>` and 4.44 ms for the HEADQ kernel; this
+  box measures it lower today. Use 2.3-3.3 ms as the range, not a point.
+- With the shipped `IK2_GRAPH=1` the same shallow arm reads 34.55 / 35.13 tok/s (28.6 ms/token), so the worst-case head
+  share is 3.29/28.6 = **11.5%**.
+
+**The sampler/transfer term does not exist as specified.** `IK2_CPU_FRAC` is the share of *expert misses* computed on
+the CPU lane (`g_cpu_frac`, `ik2_main.cu:6155`), not a logits copy. Interleaved `--gen 256`, other settings at the live
+config: `IK2_CPU_FRAC=0.5` 34.55 / 35.13 tok/s (mean 34.84, 28.7 ms), `IK2_CPU_FRAC=0` 30.57 / 33.46 (mean 32.02,
+31.2 ms) - a **+2.8 tok/s (~2.5 ms/token) CPU-lane effect, ~8.8%**, and it is the expert lane, not vocabulary. In the
+greedy CLI path the post-head tail is `cand`-less: `argmax_sum` over 200,058 + a 4-byte copy; the full
+`n_vocab * 4` (800 KB) host copy exists only in `OutMode::kLogits` (`ik2_main.cu:3180`). So the only decode term that
+scales with vocabulary here **is the head GEMV itself** - which is why the answer below is decided by the head alone.
+
+### 2. How much of the vocabulary could be dropped
+
+Vocabulary from `...\inkling-2-mini\maya-ik2\tokenizer\vocab.json` (200,058 entries, bijective onto 0..200057) and
+`token_type.json` (199,998 normal, 60 special). Token strings are GPT-2 byte-level, decoded back to raw bytes before
+classification. Head row = 2304 values of Q5_K = 9 blocks x 176 B = **1,584 B**; `n_rows` = 201,024 (966 pad rows), so
+the dense head is 318.4 MB.
+
+| class | rows | % of vocab | head MB | % of head |
+|---|---|---|---|---|
+| pure ASCII printable (len >= 2) | 103,192 | 51.58 | 163.5 | 51.3 |
+| other script (Cyrillic/Greek/Arabic/Hebrew/Indic/...) | 44,701 | 22.34 | 70.8 | 22.2 |
+| CJK (Han/hiragana/katakana/hangul/thai/...) | 31,777 | 15.88 | 50.3 | 15.8 |
+| other Latin / Latin-1 & non-CJK unicode (accented, NBSP, em space, punctuation) | 18,193 | 9.09 | 28.8 | 9.0 |
+| BPE fragment, not valid standalone UTF-8 (e.g. `f0a4`) | 1,879 | 0.94 | 3.0 | 0.9 |
+| byte fallback (ids 0-255, single raw byte) | 256 | 0.13 | 0.4 | 0.1 |
+| special (`token_type=3`, 60 of them, ids 199998-200057) | 60 | 0.03 | 0.1 | 0.0 |
+
+| policy | kept rows | % vocab | head MB | % head | projected head ms (shallow / deep) | saved (shallow / deep) |
+|---|---|---|---|---|---|---|
+| P1 = specials + byte-fallback + ASCII printable | 103,508 | 51.74 | **164.0** | 51.5 | 1.70 / 1.11 | **1.59 / 1.04** |
+| P2 = P1 + other-Latin | 121,701 | 60.83 | **192.8** | 60.5 | 1.99 / 1.30 | 1.30 / 0.85 |
+| P3 = all but CJK/other script | 168,281 | 84.12 | **266.6** | 83.7 | 2.76 / 1.80 | 0.54 / 0.35 |
+
+Projection is linear in head bytes off the measured 3.292 ms (shallow run A) and 2.155 ms (deep) - the head is a
+bandwidth-bound GEMV over the same 2304-wide rows, so bytes are the right scaling variable. Against the middle
+shallow reading (2.291 ms) P1 saves 1.11 ms. Note the 2.29-3.29 spread is worth more than the whole P3 saving.
+
+### 3. Quality risk: does English text stay inside the subset?
+
+`--score` over 599 positions of English natural text (first 600 ids of `hill-climb\prefill-tokens-2048.txt`, decoded:
+"Running Inkling-2-Small - phase 1, the specification..."), `--chunk 1`, canonical identity recipe
+(`IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`): mean NLL 2.710893, PPL 15.0427, 599 positions.
+
+| policy | top-1 inside | top-3 inside | top-5 inside | `next=` inside |
+|---|---|---|---|---|
+| P1 | **100.00%** (599/599) | 99.17% | 96.99% | 100.00% |
+| P2 | **100.00%** | 100.00% | 100.00% | 100.00% |
+| P3 | **100.00%** | 100.00% | 100.00% | 100.00% |
+
+P1 never misses top-1 on this text; its 18 top-5 misses are non-ASCII ids (em space, NBSP-class), i.e. sampling at
+temperature 1.0 would hit a remap/fallback about 3% of positions, and top-3 0.8%. So even P1 does not break greedy or
+near-greedy English decoding - the quality risk is *not* what kills this idea. (Caveat: one English/technical sample,
+ASCII-dominated; code, non-English or prompt-echo workloads are unmeasured.)
+
+### 4. Verdict
+
+**Not worth 3-5 days.** The head is 2.2-3.3 ms of a 29-37 ms token (5.8-11.5%), and the most aggressive defensible
+subset (P1, 51.7% of rows) removes only 48.5% of its bytes: **~1.0-1.6 ms/token, typically ~1.1 ms** - a third of the
+~3 ms bar, and less than the run-to-run spread already in the measurements. P3 (84% of rows kept, the only one that
+could be shipped without a remap story for non-ASCII) buys ~0.4-0.5 ms, i.e. noise. The measurement was also kind to
+the idea: the decode path has no second vocab-scaled op (the `IK2_CPU_FRAC` delta is the expert CPU lane, not a logits
+copy), so nothing else shrinks alongside the head. The blocker is that a 200k-row Q5_K GEMV is already only ~10% of a
+token on this 8 GB box, where expert streaming and attention dominate. If a 3 ms target is real, it lives in the expert
+path or the K/V/attention term at deep context, not in `lm_head`.
+
+*Environment note:* the live 8095 server was **not on this box** at any point in this work - `127.0.0.1:8095` refused
+connections, no `maya-ik2.exe` process existed, GPU used 1,905 MiB (desktop), free 6,120 MiB of 8,192 MiB, and the
+`/v1/models` clients on this machine were talking to `192.168.1.82:8095`. The "stop the server / >= 7,500 MiB free"
+gate therefore could not be met as written (the card's ceiling here is ~6.1 GiB with the desktop loaded); no server was
+stopped, none was started, and the remote one was left untouched. Config `maya-inkling-2-mini.json` untouched, md5
+still `B745DBD467556E262B009AE45C0A1BE8`.
