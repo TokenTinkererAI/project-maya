@@ -3072,3 +3072,34 @@ Bytes are 473k keys a token x 2 (K and V) x 8 KV heads x 128 dims x 1 B (fp8) = 
 **4. Numerics — it is not bit-exact, and it does not need to be.** `--score --chunk 1` over 4,199 positions (4,200 ids, so nk passes 1024 and AT4 really runs): **NLL 2.189619 OFF against 2.190020 ON, +0.0004** — two orders inside the +0.02 stop. mean |dlp| 0.049, max |dlp| 2.15 (one outlier position), **0 argmax flips in 4,199**, and the 31-token greedy stream at 54k is **identical** token for token. The 31-position gate cannot see AT4 at all (nk=32 < 1024) and returns 4.761659 in both arms — that agreement is not evidence about AT4, and is reported only so it is not mistaken for one.
 
 **Verdict: do not enable `IK2_AT4` on this box.** It is **+1.35 ms of attention and +0.7 to +1.3 ms of wall at 54k (3.6 pct slower)**, for numerics that are neutral (NLL +0.0004, 0 flips of 4,199) — a slowdown with nothing bought. The config is left unset, as instructed. If AT4 is ever revisited here, the experiment to run is P: the kernel is being handed 128 splits for a 422-key reduction each, and the one thing the lab's win proves is that the shape can work at a different geometry.
+
+#### The routing round trip, priced before it was built (Step 0 only, no code)
+
+The instrumented table put routing + D2H at 3.13 ms a token (10.8 pct) and ~65 us a visit, and the brief's premise was that a ~1 KB host exchange was the cost, with a device-side table build (PolyStrata's `STRATA_INK_KERNEL_TABLES`) as the fix. **Step 0 says the exchange is already minimal and the assembly is a fifth of the host work, so no kernel was written.** Numbers below are one run, 119 tokens, 5,712 visits, live env, host stamps plus one event pair per visit (`IK2_RTPROF`, reverted — 0 marker hits in `src/`).
+
+| leg of the round trip | us a visit (mean of 5,712) |
+|---|---|
+| router GEMM launch (`gemm16` → cuBLAS, 128 x 2304) | 14.00 |
+| **tables** (host `route_tables`: the tier's bias / tail-skip table) | **11.19** |
+| route kernel launch | 15.28 |
+| **D2H launch** — **1 copy, 99.0 bytes a visit** | **14.07** |
+| **sync** (`cudaStreamSynchronize`) | **268.29** |
+| *router + route on the device, for comparison* | *26.09* |
+| **placement** (host: the hit/miss classify, `EC.get`, the pack's fields) | **10.40** |
+| pack H2D launch (1,792 B) | 10.40 |
+| **sum of the legs** | **343.62** |
+
+One visit, printed raw rather than averaged (the second visit of the run, before the pipeline settles): router 15.60, tables 5.40, route 52.40, D2H 17.70, sync 179.60, device 18.43, placement 68.80, pack 10.30 — **349.80 us**. The single-visit shape matches the mean's.
+
+**What that says, leg by leg.**
+
+- **The D2H is not the cost.** One async copy of `S * 8 = 99` bytes a visit, i.e. one 99-byte transaction; there is nothing to batch or widen. Its 14 us is the *launch* (a driver call), not the transfer, and the transfer of 99 bytes over PCIe 4.0 is under a microsecond. The brief's "cut the exchange to one packed transfer" shape is **already the state of the tree**.
+- **The sync is not routing.** 268 us against 26 us of actual router-GEMM + route-kernel device time is 10x: it is the host stopping to let the GPU drain everything queued so far, not the round trip's own work. It is also why the span is not a stable quantity — see the cross-check below.
+- **Host assembly is 21.6 us of a 75.4 us host cost** (tables 11.2 + placement 10.4). The other 53.8 us is four driver calls (cuBLAS GEMM, route, D2H, pack), which a device-side table build does *not* remove — the host still launches the router, the route kernel and the pack, and still has to classify hits and misses for the fetch and the CPU-lane split, which the brief correctly says must stay.
+- **The ceiling for the preferred shape is therefore ~1.04 ms a token** (21.6 us x 48 visits), and that is before the instrument's own inflation.
+
+**Cross-check, and why the span is soft.** An independent instrument from the previous round (`IK2_TOKPROF`, event pairs, one visit in eight sampled) put the same bracket — router note to after the sync — at **65 us a visit**, 3.13 ms a token. This one puts the host legs alone at ~54 us and the span at 344 us. Both cannot describe the same steady state, and the reason is that the sync is where a host running ahead meets a GPU catching up: any instrument that changes host speed moves the meeting point. It is measurable: this run is **30.8 ms a token against 28.2 ms without the instrument** (+54 us a visit), and the per-visit `cudaEventElapsedTime` call that the sync needs is most of that. So treat this table's *composition* as the finding and its *absolute* sync term as an artefact; the D2H bytes, the copy count and the assembly legs are the parts that do not move.
+
+**Verdict: null, and the premise is retired rather than postponed.** The exchange is one 99-byte copy — already minimal — and the assembly a device-side build would take over is 21.6 us of a 75.4 us host cost whose remainder is four driver calls it cannot touch. Even at the nominal 1.04 ms, and at the ~0.5 ms the instrument's inflation implies, that is at or under the >= 0.5 ms bar with none of it demonstrated, for a change that has to preserve the pack ring's ordering contract and the hit/miss classification on the host. **No `IK2_RTAB` gate was created, no kernel was written, and there is no `hill-climb/rtab-null.patch` because there is no diff to keep** — the tree is at `30775688` plus this record, `src/` untouched, exe rebuilt to 10,881,024 B, and the gates re-run on it (greedy `7c90ec21…`, NLL 4.761659 / PPL 116.9398, `ik2_kernels_test` all passed, config md5 `B745DBD4…` unchanged).
+
+If this is ever reopened, the only piece that survives the arithmetic is `route_tables` alone (11.2 us a visit, ~0.5 ms a token, the host's per-visit rebuild of the tier's bias table) — and the same objection applies: it is a fifth of a host cost that is dominated by driver calls, and the sync in front of it absorbs whatever the host saves.
