@@ -2947,3 +2947,37 @@ STEP 0 only - hypothesis test, nothing built, nothing shipped, `src/` untouched.
 **Verdict: STOP, per STEP 0's own rule.** The ladder (V1 aligned 48-B window, V2 two address streams, V3 prefetch depth 2) prices at zero, because the hypothesis it was written against - 54 GB/s, 12 pct of peak, latency-bound - is not true of this box. Nothing was built, no `IK2_EXPD` gate exists, the tree is at `eda57f17`, and `build\Release\maya-ik2.exe` is rebuilt to 10,881,024 B with the pre-change copy at `maya-ik2.pre-expd.exe`; identity re-checked on it (greedy `7c90ec21…`, NLL 4.761659 / PPL 116.9398) and `ik2_kernels_test` all passed with `IK2_EXPD` unset and set. Probe source kept at `hill-climb/expd-probe.cu`.
 
 What this changes for the next piece of work: **the expert GEMVs are 8.0 ms and 29 pct of the token, already at 202 GB/s.** The 19.5 ms that is not expert weights is now the only place a >= 1 ms win can come from on this box, and the audit trail says what is in it - the head (2.2-3.3 ms), the combine and conv, the 96 launches a token, and the attention at depth. Two caveats on the 7.96 ms, stated rather than buried: the ablated arm runs on stale activations, so its downstream kernels may be marginally faster or slower than a real token's (the sign of that error is unknown, but the ablated arm is the faster one, so 7.96 ms is if anything an upper bound on the expert cost, which pushes 202 GB/s up, not down); and the probe reads a synthetic 512 MB VRAM buffer, so it is the pattern's ceiling, not the kernel's achieved rate against the staging pools.
+
+#### The non-expert 19.5 ms: ablation table
+
+Measured on this box the same way the expert cost was: one temporary bitmask (`IK2_ABL`), one bit a group, the group's launches removed and everything else in the visit left running, 3 interleaved rounds an arm, arm order rotated each round. Temporary patch reverted in full (grep for `IK2_ABL`/`kAbl` over `src/` returns 0), `src` clean, exe rebuilt to 10,881,024 B, identity and tests re-verified on it.
+
+**The box was ~11 pct slower in this session than when the 19.5 ms baseline was taken** (control median 32.33 tok/s = **30.93 ms/token** here, against 27.4 then; the same slowdown shows in the deep control, 39.41 against 34.3). Every figure below is from this session's runs, so the column closes against *this* control; the ratios are what transfer.
+
+| group (ablation) | tok/s median | ms/token | Δ ms | pct of control |
+|---|---|---|---|---|
+| **control** (`IK2_ABL` unset) | 32.33 | **30.93** | — | 100 |
+| expert kernels (both launches) | 45.07 | 22.19 | **8.74** | 28.3 |
+| LM head GEMV (`mv1(M.out_w)`, 200k rows) | 39.17 | 25.53 | **5.40** | 17.5 |
+| dense projections (q, k, v, r, gate, wo; `matmul`→`mv1`→`mv_q8p`, 48 visits) | 36.50 | 27.40 | **3.53** | 11.4 |
+| combine + short conv + residual (`moe_combine_conv`) | 35.54 | 28.14 | **2.79** | 9.0 |
+| attention decode (`attn_decode_fp8`, nk = 65) | 34.28 | 29.17 | **1.76** | 5.7 |
+| **remainder** (routing round trip + router GEMM, the norms/`attn_res`, embed, sampler, ~96 launches, the host's placement work) | — | 8.71 | **8.71** | 28.2 |
+
+**Deep, 54,000 ids, `--gen 128`, 1 v 1:** control 39.37 / 39.45 ms, attention decode removed 30.00 / 29.68 ms → **9.57 ms/token at depth (24.3 pct)**, against 1.76 ms at nk = 65. That is the whole of the shallow-to-deep growth: the deep control is 8.48 ms above the shallow one and attention alone is 7.81 of it.
+
+Per byte, at each arm's own traffic:
+
+| term | bytes/token | ms | GB/s | note |
+|---|---|---|---|---|
+| experts | 1,607 MB | 8.74 | **184** | arithmetic-bound (SASS: 8.98-10.7 instr/weight, 1.28 ms issue floor for down) |
+| LM head | ~318 MB (Q5_K, 200,058 rows) | 5.40 | **59** | same `mv1` code path as the projections, which do 260 |
+| dense projections | ~918 MB (q8 blocks, 48 visits) | 3.53 | **260** | 58 pct of peak — at the practical roofline |
+| attention, nk=65 | ~6 MB | 1.76 | 3.6 | latency-bound at short nk, not bandwidth |
+| attention, nk=54k | ~0.97 GB of fp8 K/V | 9.57 | **~100** | grows linearly with context |
+
+**Two arms could not be measured and are not in the table.** `route` + its D2H (arm 8) crashes: the route kernel writes `W.inv` / `W.tok` / `W.wt`, which `moe_combine_f32` indexes `W.y32` with, and the per-visit `cudaStreamSynchronize` is also what stops the host outrunning the pinned pack ring (4 slots) — removing it produced an illegal access, not a measurement. Removing the whole round trip once gave 10.7 ms, but only by letting 48 visits of the pipeline run ahead of the host, i.e. by breaking the dependency rather than measuring it; that number is the ceiling on what a device-side route could hide, not the routing's cost. Its cost is inside the 8.71 ms remainder, and the engine's own DROUTE instrumentation from an earlier round put the host's orchestration at 45 us/visit ≈ 2.2 ms/token. `attention prep` was folded into the attention arm (it must stay: it writes the K/V cache).
+
+#### What the ranking says to build next
+
+**The head, then attention at depth.** The head is the one clear defect in the table: 5.40 ms for ~318 MB is **59 GB/s**, while the dense projections — literally the same `matmul` → `mv1` path, the same 48 visits, a different weight format — do **260 GB/s** on 918 MB. That is 4.4x below its own code path's roofline, so it is a format/kernel mismatch (Q5_K rows through `mv_blocks`), not a physics limit; it is also the term the earlier vocab-subset study only half-priced, because removing half the rows halves the bytes but leaves the per-byte rate at 59. The experts (8.74 ms, 184 GB/s) are closed — SASS at 8.98-10.7 instr/weight on a 1.28 ms issue floor for the down kernel, and the EXPC round showed every instruction removed converts at exactly its issue share, so there is nothing there but arithmetic. The dense projections are **already at a roofline** (260 GB/s, 58 pct of peak on a strided q8 GEMV) — leave them alone, and treat any future claim about them as suspect. Two things to keep on the watch list rather than build now: the **remainder** is 8.71 ms (28 pct) and is the largest un-attributed block, so a device-side routing round trip is worth scoping with the DROUTE counters before it is worth building; and **attention at depth** is 9.57 ms at 54k (24 pct) and grows ~0.18 ms per 1,000 tokens — at 128k it would be ~23 ms and the biggest term in the token by far, which makes it the structural project after the head, not before it.
