@@ -5234,6 +5234,23 @@ attn_split_at2_kernel(const float* __restrict__ q, const float* __restrict__ r, 
 //  lane-owns-dims with the group's alpha/beta merged into the running state once.  The partials are attn_split_kernel's
 //  own ([p][head][130] = max, sum, o[128]), so attn_combine_kernel is untouched.  The online softmax's grouping moves,
 //  so this is not bit-exact to attn_split_at2_kernel; the stored fp8/f16 values and the fp32 sums are the same.)
+static int at4_p_override(int P, int nk, int window) {
+    static const int v = [] {
+        const char* e = std::getenv("IK2_AT4_P");
+        const int n = e ? std::atoi(e) : 0;
+        return n > 0 ? std::clamp(n, 1, 128) : 0;
+    }();
+    if (!v) return P;
+    const int use = std::min(v, P);   // (never above the caller's own: the partials' scratch is sized for it)
+    static int said = 0;
+    if (said < 8) {
+        ++said;
+        std::printf("AT4 split count: %d a head (IK2_AT4_P %d, engine %d; nk %d, %s layer)\n", use, v, P, nk,
+                    window < (1 << 30) ? "sliding" : "full");
+        std::fflush(stdout);
+    }
+    return use;
+}
 static bool at4_on() {
     const char* e = std::getenv("IK2_AT4");
     return e && std::atoi(e) != 0;
@@ -8537,7 +8554,7 @@ void attn_multi_impl(const float* q, const float* r, const float* sink, const KV
         std::fprintf(stderr, "ik2::k::attn_multi: d_rel %d\n", d_rel);
         std::abort();
     }
-    const int P = std::min(128, std::max(1, (nk + 63) / 64));
+    const int P = at4_p_override(std::min(128, std::max(1, (nk + 63) / 64)), nk, window);
     float* part = scratch;
     attn_split_launch<KV>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale, proj, d_rel, extent, window, part,
                           nullptr, P, nq, s);
@@ -8706,7 +8723,7 @@ void attn_decode_impl(const float* q, const float* r, const float* sink, const K
         std::abort();
     }
     // Flash-Decode splits over chunks of ~64 keys, up to 128 blocks per head (partials written directly to scratch)
-    const int P = std::min(128, std::max(1, (nk + 63) / 64));
+    const int P = at4_p_override(std::min(128, std::max(1, (nk + 63) / 64)), nk, window);
     if (P == 1) {
         attn_decode_kernel<KV><<<H, 128, 0, s>>>(q, r, sink, kc, vc, kv_cap, H, Hkv, k0, nk, qpos, qk_scale,
                                                    v_inv_scale, proj, d_rel, extent, window, out, kv4, row4, kv4k);
