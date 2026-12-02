@@ -3002,3 +3002,40 @@ Every ON run sits below every OFF run: the two kernels separate cleanly, and the
 **`IK2_HEADQ` reproduces as flat, and for the right reason.** 2.444 -> 2.380 ms is **0.064 ms/token** (2.6 pct of the head, 0.2 pct of the token) shallow, and 0.021 ms at depth. The wall agrees: 31.30 -> 31.12 ms shallow (paired median +0.90 pct, 4 of 6 pairs positive, which is this box's noise floor), and deep 35.29 / 35.05 ms — inside the clock step that happened mid-campaign. The "35 pct on the lab" does not transfer: on this box the second kernel changes the head by 2.6 pct, so the wall cannot see it. Both kernels' resource usage, from `cuobjdump -res-usage`: `mv_blocks_kernel<8,2>` REG 64 / 16 B stack, `mv_blocks_q5k_head_kernel<8,2>` REG 71 / 0 stack, both 12,564 blocks of 256 threads — and the launch print confirms `mv_blocks: N 201024 K 2304 type 13 -> mv_blocks_kernel<8,2>` and `type Q5_K -> mv_blocks_q5k_head_kernel<8,2>` respectively, so the arm really is the kernel it claims.
 
 **Verdict: the head is 2.44 ms, the ablation's 5.40 ms is superseded, and a new Q5_K kernel is not worth 1-3 days.** The head is 7.8 pct of a shallow token at 130 GB/s; the ceiling for a perfect head kernel — the same 260 GB/s the projections get — is 1.22 ms, i.e. **at most 1.2 ms/token**, and the one already-written attempt at that shape captures 0.064 of it. That gap is not a load-shape defect (HEADQ *is* the coalesced 4-rows-a-warp shape and it moves 2.6 pct), it is the Q5_K decode's arithmetic: the same ~4 instructions per weight that make the generic expert formats 2x the specialising kernel's per byte. Against the other terms re-measured this session — experts 8.74, attention 9.57 at depth — 1.2 ms of theoretical head room with 0.06 demonstrated does not earn a build; if the owner wants it anyway, the honest first step is the vocab subset already priced at ~1.1 ms, which removes rows rather than fighting the format.
+
+#### The decode token, attributed by instrument (not ablation)
+
+No ablation this round. Eight cudaEvent rings, one a launch group, recorded on `g_s`, drained by `cudaEventQuery` when a slot comes round again and by one device sync at exit — no in-loop synchronisation, so the run is the normal one. `IK2_TOKPROF`, default off, reverted (0 marker hits in `src/`). One visit in eight is bracketed, its offset rotating with the token, so the event load is an eighth of the launches and 235 measured tokens cover every visit index; the totals are scaled back up by 8. The first 20 tokens are discarded.
+
+**The instrument's own cost, measured by bracketing controls either side:** shallow control 35.23 / 35.58 then 35.19 tok/s (28.39 ms), instrumented 34.58 (28.92 ms) — **+0.53 ms, 1.9 pct**; deep control 27.55 / 27.96 (36.03 ms), instrumented 26.95 (37.11 ms) — +1.08 ms, 3.0 pct. Closure is against the instrumented run's own wall, so the instrument is inside the residual, not the groups.
+
+**Calibration check, and it passes.** The head reads **2.08 ms shallow / 2.20 ms deep** here against 2.44 ms measured directly in the previous (slower) window; the ratio of the two boxes' tokens is 28.4/31.3 = 0.91, and 2.44 x 0.91 = 2.22. The instrument reproduces the known number, so the rest of the column can be trusted.
+
+| group (bracketed launches) | shallow ms | shallow pct | deep ms | deep pct |
+|---|---|---|---|---|
+| experts — gate_up + down, both parts of the visit | **7.78** | 26.9 | **7.97** | 21.5 |
+| attention — `prep_qkv_r_fp8` + `attn_decode_fp8` + `gate_mul` | 2.12 | 7.3 | **9.43** | **25.4** |
+| dense projections — q/k/v/r/gate + wo + the k/v shortconv + conv_rec | **6.33** | 21.9 | 6.41 | 17.3 |
+| routing — router GEMM + `route` + its D2H + the wait | **3.13** | 10.8 | 3.19 | 8.6 |
+| norms — the attn-input and MoE-input `attn_res_rms_f16`/`loop_gates` | 2.20 | 7.6 | 2.26 | 6.1 |
+| LM head — `mv1(out_w)` + argmax + D2H + sync | 2.08 | 7.2 | 2.20 | 5.9 |
+| combine + residual — `moe_combine_conv` / `combine_f32`+`conv4_res` | 0.87 | 3.0 | 0.85 | 2.3 |
+| embed — `rms(embd)` + pos | 0.03 | 0.1 | 0.04 | 0.1 |
+| **sum of the groups** | **24.52** | 84.8 | **32.34** | 87.1 |
+| **residual** (wall − sum): launch gaps, the CPU lane's join, the sampler, the CLI | **4.40** | 15.2 | **4.77** | 12.9 |
+| wall (instrumented run) | 28.92 | 100 | 37.11 | 100 |
+
+Per-byte, with the traffic each group actually moves:
+
+| group | bytes/token | shallow GB/s | deep GB/s | roofline |
+|---|---|---|---|---|
+| experts | 1,607 MB | 207 | 202 | instruction-bound (8.98-10.7 instr/weight; the shape alone reaches 421) |
+| projections, GEMV part | ~918 MB | ~145 as bracketed | ~143 | 260 measured on the same path — so the block is carrying ~2.8 ms of shortconv/conv_rec launches beside the GEMVs |
+| head | 318.42 MB | 153 | 145 | 260 on `mv1` |
+| attention | 6 MB shallow / ~0.97 GB deep | latency | **103** | 421 (the pattern's measured ceiling) |
+| routing | ~1 KB a visit | — | — | **65 us a visit**, no bandwidth term at all |
+| norms, combine, embed | ~5 MB | — | — | 48-192 launches, launch-bound |
+
+**What the table says.** At the shallow token the two largest rows are the ones already known to be at their limits — the experts (7.78 ms at 207 GB/s, instruction-bound: the EXPC round showed a 20.6 pct instruction cut converts at exactly its issue share and nothing more, and the access pattern alone sustains 421 GB/s) and the projection GEMVs (~3.5 ms of the 6.33 at ~260 GB/s, which is the practical ceiling for a strided q8 GEMV). **The largest cost in the table that is not at any roofline is routing: 3.13 ms a token, 65 us a visit, for a round trip whose payload is about a kilobyte** — it is a host dependency, not work, and it is 11 pct of the shallow token. At the 54k prompt the picture changes completely: **attention is 9.43 ms (25.4 pct), the largest single row, at ~103 GB/s against the 421 GB/s the same access pattern reaches in isolation, and it grows ~0.18 ms per 1,000 tokens** (2.1 ms at 65 ids, 9.4 at 54k) — so at the owner's 100k prompts it is ~18 ms and nothing else is close. If one project is to be picked: the attention's 4x gap to its own pattern is the only large row that is both off a roofline and growing, and routing is the cheapest 3 ms in the table if the round trip can be moved to the device.
+
+*Method note for the next round:* the first cut of this instrument recorded its events on stream 0 while the kernels run on `g_s`, which reported 46.7 ms of groups against a 35.9 ms wall and would have been read as a finding. Two things catch that: the head's calibration check (it read 2.16 against a known 2.2-2.4, only by luck of the gap structure) and the sum exceeding the wall. Check both before believing a column.
