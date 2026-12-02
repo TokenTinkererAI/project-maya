@@ -2799,3 +2799,116 @@ What *is* worth ≥1 ms is bytes and where they come from: at the 55-60 pct PCIe
 Explicitly: the 3.64 ms issue floor, the 1,607 MB, the 40.2 ms byte figure and the per-class ms column are **arithmetic on measured inputs** (SASS instruction counts, header block sizes, visit counts). The 55-60 pct PCIe share is an **inference from the two-rate reconciliation** and is the one number a single instrumented run would overturn or confirm. If it turns out the bytes are all VRAM-resident and 40 GB/s is a random-access ceiling, then the byte floor is not 448 GB/s but ~40, the expert path is worth ~35 ms of layout work (coalescing the 4-lane-per-block NVFP4 reads into full 128-B lines), and the verdict inverts — which is exactly why the counter comes before the kernel.
 
 *State:* `src/`, `tests/`, `cmake/` untouched; `git status --short -- src tests cmake` empty. No build, no engine, no config edit, no push. Records: this section; ledger row `win-expert-audit-2`.
+
+### Expert GEMV: the instruction count is the limit, not the link (2026-12-02)
+
+Follow-up to the re-audit above. **That audit's transport conclusion was wrong**, and the correction is in this section's first paragraph, because the two mechanisms it then priced are the ones built here. Read-only on the lab (not contacted), live config untouched (`maya-inkling-2-mini.json`, md5 `B745DBD467556E262B009AE45C0A1BE8`), `src/` left exactly as it was found.
+
+**The correction (measured, the engine's own counters).** The previous section's "~55-60 pct of expert bytes cross PCIe" was an inference from a 40 GB/s aggregate that came from the lab, where it had conflated instruction-bound behaviour with bandwidth. On this box the engine prints the split, and it says the opposite:
+
+```
+offload: 375 of 3072 experts in VRAM (1.5 GiB), the rest fetched ...
+generation: 255 tokens in 7.60 s (33.53 tok/s); cache 89986 hits, 7364 misses in it
+```
+
+**28.9 misses/token = 7.5 pct of the 384 picks**; at ~3.8 MiB an expert that is **~110 MB/token over the link ≈ 4 GB/s** — PCIe 4.0 x16 has ~25 GB/s and is 16-20 pct used. The 1,607 MB/token is real but it is the *resident* picks' read volume (355 picks × ~4.5 MB) from VRAM/pinned memory: at 29.8 ms/token that is **54 GB/s, 12 pct of the 448 GB/s peak**. So the expert GEMVs are neither bandwidth- nor link-bound, and the instruction count is what was left to attack.
+
+This audit's own runs repeat the measurement (same env as the speed arms below, `IK2_CPU_FRAC=0.5`): **33.8-39.7 misses/token, 151-178 MB/token, 5.0-5.7 GB/s of PCIe** at 27.3 ms (shallow) and 34.3 ms (54k). The link stays over 75 pct idle in every arm.
+
+#### 1. What was built (`IK2_EXPC`, default OFF)
+
+Two mechanisms in `experts_down_nvfp4_kernel<4>`, both from the SASS of this binary:
+
+1. **The activation decoded once for the warp's rows.** `u32_to_f2` of the same 16 halves ran `ROWS` (4) times — 32 `HADD2.F32` a 16-value sub-block, 18 pct of the loop. The loop is turned inside out over the warp's four rows so a lane converts its 16 values once and every row reuses them; `keep_reg()` (an empty `asm volatile("" : "+f")`) pins them, because a first cut without it had ptxas rematerialising the conversion inside each row body (20 a row, 575 instructions — i.e. the compiler was already hoisting and the barrier changed nothing, so the simple form is what stands).
+2. **The ue4m3 scale chosen at compile time.** `ue4m3x()` was `g_e4lut ? c_e4m3[x] : ue4m3(x)` on a `__constant__`, which ptxas compiles as **predication**: both sides issue, so ~20 instructions a sub-block were dead work at `IK2_E4LUT=1`. The choice is now a template parameter (`LUT`), so exactly one path is in the instruction stream; the LUT side reads the table `set_e4lut()` fills from `ue4m3()` itself, which the kernel test already asserts is bit-equal over all 256 entries.
+
+A third variant was tried and discarded: staging the decoded activation in shared (16 floats + 4 pad a sub-block, so lane *l*'s float4s land on bank groups eight apart and `LDS.128` is conflict-free). It is *worse* on both axes — 149 instructions a row against 143.75, and REG 60 for 8 blocks/SM against 56 for 9 — so the register form is the one measured.
+
+Dispatch: `ik2_kernels.cu:8391` area — `expb_on()` still wins, then `expc_on()` picks `experts_down_nvfp4_exc_kernel<kExpaRowsDown, true|false>` by `g_e4lut_host`, else the kernel above, unchanged. Gate `IK2_EXPC` read once (a `static` lambda, as `IK2_EXPA`/`IK2_EXPB`). Banner in `ik2_main.cu` next to Step B's. Diff kept at `hill-climb/expc-null.patch`.
+
+#### 2. SASS re-count (`-res-usage` and `-sass`, sm_86)
+
+| kernel | REG | STACK | blocks/SM (warps) | instr / 16 values | instr/weight |
+|---|---|---|---|---|---|
+| `experts_down_nvfp4_kernel<4>` (OFF) | 52 | 0 | 9 (36, 75 pct) | **181** | **11.31** |
+| `experts_down_nvfp4_exc_kernel<4,true>` (ON) | 56 | 0 | 9 (36, 75 pct) | **143.75** (575 / 4 rows) | **8.98** |
+| `experts_down_nvfp4_exc_kernel<4,false>` (ON, no LUT) | 56 | 0 | 9 (36, 75 pct) | 143.75 | 8.98 |
+| shared-staging variant (discarded) | 60 | 0 | 8 (32, 67 pct) | 149.0 | 9.31 |
+
+**−20.6 pct instructions, −8 registers of headroom used, same 9 blocks and same 36 warps.** The mix, hot loop, `HADD2.F32` separated out:
+
+| | OFF (181) | ON (143.75) |
+|---|---|---|
+| FFMA | 25 | 25.0 |
+| FMUL/FADD | 15 | 13.0 |
+| `HADD2.F32` — activation | **16** | **4.0** (16 per 4 rows) |
+| `HADD2.F32` — weight e2m1 decode | 16 | 16.0 |
+| LOP3 | 40 | 33.5 |
+| SHF | 13 | 12.0 |
+| PRMT | 8 | 8.0 |
+| IALU (IADD3/IMAD/LEA) | 30 | 22.0 |
+| LDG.32 | 3 | 3.0 |
+| LDG.128 | 2 | 0.5 (2 per 4 rows) |
+| LDC (the ue4m3 scale) | 1 | 1.0 |
+| ISETP / CTRL / MOV | 11 | 8.0 |
+| *predicated `@!P`, dead work* | **20** | **2.0** |
+
+Both mechanisms landed where the audit said they were: the activation's 16 `HADD2` a sub-block fell to 4 (amortised over the four rows), and the 20 predicated instructions fell to 2.
+
+#### 3. Numeric: bit-exact, 0 positions moved
+
+`--score @<gate65[:32]> --chunk 1` (`IK2_CPU_FRAC=0 IK2_CACHE_BIAS=0 IK2_TAIL_SKIP=0`, `IK2_POP_OUT` set, `IK2_XGLOBAL` unset, `IK2_E4LUT=1`, `IK2_EXPA=1`), both arms on the same binary:
+
+| arm | NLL | PPL | mean ǀΔlpǀ | max ǀΔlpǀ | top-1 flips |
+|---|---|---|---|---|---|
+| `IK2_EXPC` unset | 4.761659 | 116.9398 | — | — | — |
+| `IK2_EXPC=1` | 4.761659 | 116.9398 | **0.000000000** | **0.000000000** | **0 of 31** |
+
+The 31 `score pos=` lines are byte-identical between arms, which is the proof the loop inversion and the template LUT are order-preserving rather than an assertion that they are.
+
+Default-off identity, exact: greedy 40 @ `labport\gate65.txt` ids sha256 (space) **`7c90ec2168efe339cd79fde6bb012cf5602f91a6b667098d0af4bacad5c121f8`**, `--score` **NLL 4.761659 / PPL 116.9398**. Both re-checked after the revert below, on the rebuilt binary, so the shipped tree still reproduces them. (The historical payload digest `c5451eb3...` came from a harness not in the tree; under any serialisation I can reconstruct from the CLI the digest is `0529f73714209e51` (records joined without separators) and it is identical in both arms. The NLL, the PPL and the greedy id sha are exact, which is what pins the payload.)
+
+#### 4. Speed
+
+Live env (`IK2_EXPA=1 IK2_PROMOTE=1 IK2_ROOM_MB=512 IK2_CPU_FRAC=0.5 IK2_XGLOBAL=1 IK2_E4LUT=1 IK2_KVLEND=1 IK2_AT2S=1`), CLI, one warm-up run an arm before the rounds, arms alternating order every round.
+
+**Shallow, 65-id prompt, `--gen 256`** — two independent batches because the first was inside the noise:
+
+| batch | arm | tok/s (all rounds) | median tok/s | median ms/token | median paired Δ |
+|---|---|---|---|---|---|
+| A, 8 rounds | OFF | 36.50 36.84 36.45 35.91 36.31 36.49 36.73 36.50 | 36.495 | 27.40 | — |
+| | ON | 37.05 37.22 36.26 36.85 36.53 36.82 36.46 37.66 | 36.835 | 27.15 | **+0.97 pct** |
+| B, 10 rounds | OFF | 36.12 36.33 36.69 36.36 35.90 36.46 36.65 36.58 36.62 35.89 | 36.410 | 27.47 | — |
+| | ON | 36.33 36.43 36.61 36.77 36.46 36.91 36.98 36.88 36.43 36.72 | 36.665 | 27.27 | **+0.86 pct** |
+
+Balanced read across both batches: **+0.70 pct and +0.93 pct (unpaired medians), +0.86 pct and +0.97 pct (median of pairs)**; 14 of the 18 pairs positive. **The shallow effect is 0.7-0.97 pct, not >= 1.0.** The spread is +0.28 to +2.31 pct with four negative pairs (-0.22, -0.52, -0.52, -0.74), so this is a real but small effect sitting on the box's noise floor.
+
+**Deep, 54,000-id prompt, `--gen 128`, 3 v 3:**
+
+| arm | tok/s | median | ms/token |
+|---|---|---|---|
+| OFF | 28.87 / 28.97 / 29.01 | 28.97 | 34.52 |
+| ON | 29.16 / 29.18 / 29.20 | 29.18 | 34.27 |
+
+**+0.72 pct, −0.25 ms/token**, and here the effect is tight: every pair is +0.66 to +0.79 pct, because the deep run has far less variance than the shallow one.
+
+#### 5. Byte accounting, from the same runs
+
+| | misses/token | MB/token over PCIe | GB/s of link (of ~25) |
+|---|---|---|---|
+| shallow OFF | 35.1 39.7 35.3 38.4 36.4 33.8 34.1 35.4 37.0 35.7 | 151-178 | 5.5-6.5 |
+| shallow ON | 38.8 38.6 37.3 38.2 37.6 33.8 32.4 36.8 35.8 36.9 | 145-174 | 5.4-6.3 |
+| deep OFF | 38.3 38.8 39.4 | 172-177 | 5.0-5.1 |
+| deep ON | 38.6 39.3 38.8 | 173-176 | 5.0-5.1 |
+
+At 4.48 MB a fetched expert (2.99 MB gate_up + 1.49 MB down). The link is at **20-26 pct of a Gen4 x16** in every arm, and the ON arm does not change it (it cannot — the kernels' bytes are identical). The transport question is settled on the record: **the link is idle; the expert read volume from VRAM/pinned memory is the 54 GB/s side of the ledger.**
+
+#### 6. Verdict: the mechanisms are right, the effect is 0.72-0.97 pct, so the code is reverted
+
+Both mechanisms are exactly what the SASS said they were — −20.6 pct instructions, −8 registers, −18 of 20 predicated instructions, bit-exact to 0 of 31 positions — and together they buy **0.25-0.26 ms/token at both prompt depths, i.e. +0.7 to +0.97 pct**, under the 1.0 pct bar. Per the brief's rule the code is **reverted**: `src/ik2/ik2_kernels.cu` and `src/ik2/ik2_main.cu` are back to `97415ace`'s content, `build\Release\maya-ik2.exe` is rebuilt from them (10,881,024 B, the pre-change size; the pre-change binary is kept at `build\Release\maya-ik2.pre-expc.exe`), `ik2_kernels_test` all passed with `IK2_EXPC` unset and set, on both the EXPC binary and the rebuilt one, and the reverted binary re-passes greedy `7c90ec21...` / NLL 4.761659. The full diff is preserved at `hill-climb/expc-null.patch` so re-enabling it is one `git apply`.
+
+What that measurement buys is calibration, and it is worth more than the 0.9 pct:
+
+- **The down kernel's issue floor is 1.28 ms of a 27-34 ms token.** Even a *perfect* down kernel — zero instructions — could not reach 1 pct at 34 ms. The 20.6 pct cut converted at 0.25 ms, which is precisely what `1.28 ms × 20.6 pct` predicts, so instruction count still converts one-for-one. But there is nothing there to win: the whole expert path's issue floor is 3.64 ms and both NVFP4 kernels are already at 8.98-10.7 instr/weight, with 16 of those instructions per sub-block being the e2m1 weight decode and 16 the FFMAs that are the arithmetic.
+- **The gate_up kernel is the bigger half and was not touched.** 510 M of the 941 M warp-instructions (54 pct against down's 35 pct), 342 instructions per 32 values. Its activation is already F32 (no `u32_to_f2`, so mechanism 1 has nothing to hoist there) and it has only 4 predicated instructions (mechanism 2 is worth 1.2 pct of that loop). A next step there would have to be structural — the swiglu and the 79 LOP3 of e2m1 unpacking — not the two cheap wins, and it would still be priced against a 1.9 ms floor.
+- **Neither the link nor the instruction count explains the token.** 1,607 MB of expert reads at 54 GB/s is ~30 ms, the issue floor is 3.6 ms, and the measured token is 27-34 ms. Whatever sets the rate is the GEMV's *achieved* 54 GB/s — 12 pct of peak, from 9-36 warps of dependent 36-byte-block reads — i.e. memory-level parallelism and access shape, not instructions and not the link. That is the only remaining >= 1 ms item in the expert path, and it is a different piece of work from either of these two.

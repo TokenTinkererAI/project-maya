@@ -1,0 +1,138 @@
+diff --git a/src/ik2/ik2_kernels.cu b/src/ik2/ik2_kernels.cu
+index 4e84bc72..966a7b82 100644
+--- a/src/ik2/ik2_kernels.cu
++++ b/src/ik2/ik2_kernels.cu
+@@ -4412,6 +4412,68 @@ __global__ __launch_bounds__(kExpaWarps * 32, 4) void experts_down_nvfp4_kernel(
+     }
+ }
+ 
++// (IK2_EXPC: the two costs the SASS audit measured in the kernel above, with the sums unchanged.
++//  1) The activation was decoded once per row - `u32_to_f2` of the same 16 halves ran ROWS times (32 HADD2.F32 a
++//     sub-block, 18 pct of the loop).  The loop is turned inside out over the warp's ROWS rows so a lane converts
++//     its 16 values once, and keep_reg() pins them: without it ptxas rematerialises the four HADD2 pairs per row
++//     instead of holding 16 floats (a first cut of this measured exactly that, 20 a row).  The dot still sees the
++//     same four float4s, in the same order.
++//  2) The ue4m3 scale was `g_e4lut ? c_e4m3[x] : ue4m3(x)` - a __constant__ predicate, which ptxas compiles as
++//     predication: both sides issue, ~20 instructions a sub-block dead.  Here the choice is a template parameter,
++//     so exactly one path is in the instruction stream.  LUT reads the table set_e4lut() filled from ue4m3()
++//     itself (the kernel test asserts all 256 entries bit-equal), so both instantiations return the same float.
++// Per output row the terms are still visited in ascending sb, with the same nvfp4_sub_dot and the same wsum, so
++// the result is the kernel above's to the bit - the identity gate proves it rather than asserting it.)
++__device__ __forceinline__ float keep_reg(float v) {   // (an empty asm: the value must live in a register, no code)
++    asm volatile("" : "+f"(v));
++    return v;
++}
++template <int ROWS, bool LUT>
++__global__ __launch_bounds__(kExpaWarps * 32, 4) void experts_down_nvfp4_exc_kernel(
++        const uint8_t* const* blob, size_t off_down, const uint16_t* h, int C, int F, size_t rb_down, float* y) {
++    const int s = blockIdx.y;
++    const uint8_t* w = blob[s] + off_down;
++    const uint16_t* hs = h + (size_t) s * F;
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int nsub = F / 16;
++    const int base = (blockIdx.x * kExpaWarps + warp) * ROWS;
++    const int nrow = min(ROWS, C - base);   // (this warp's rows; the tail block is short when C is not a multiple)
++    const uint8_t* wr[ROWS];
++#pragma unroll
++    for (int j = 0; j < ROWS; ++j) wr[j] = w + (size_t) (base + j) * rb_down;
++    float acc[ROWS];
++#pragma unroll
++    for (int j = 0; j < ROWS; ++j) acc[j] = 0.0f;
++    for (int sb = lane; sb < nsub; sb += 32) {
++        const uint16_t* hp = hs + (size_t) sb * 16;
++        const uint4 u0 = __ldg((const uint4*) hp), u1 = __ldg((const uint4*) (hp + 8));
++        const float2 f0 = u32_to_f2(u0.x), f1 = u32_to_f2(u0.y), f2 = u32_to_f2(u0.z), f3 = u32_to_f2(u0.w);
++        const float2 f4 = u32_to_f2(u1.x), f5 = u32_to_f2(u1.y), f6 = u32_to_f2(u1.z), f7 = u32_to_f2(u1.w);
++        const float4 x0 = make_float4(keep_reg(f0.x), keep_reg(f0.y), keep_reg(f1.x), keep_reg(f1.y));
++        const float4 x1 = make_float4(keep_reg(f2.x), keep_reg(f2.y), keep_reg(f3.x), keep_reg(f3.y));
++        const float4 x2 = make_float4(keep_reg(f4.x), keep_reg(f4.y), keep_reg(f5.x), keep_reg(f5.y));
++        const float4 x3 = make_float4(keep_reg(f6.x), keep_reg(f6.y), keep_reg(f7.x), keep_reg(f7.y));
++        const int sub = sb & 3;
++        const size_t off = (size_t) (sb >> 2) * 36;
++#pragma unroll
++        for (int j = 0; j < ROWS; ++j) {
++            if (j >= nrow) break;
++            uint32_t sc, q0, q1;
++            expa_nv_words(wr[j] + off, sub, sc, q0, q1);
++            const uint8_t sb8 = (uint8_t) (sc >> (8 * sub));
++            const float d = LUT ? c_e4m3[sb8] : ue4m3(sb8);
++            acc[j] += d * nvfp4_sub_dot(q0, q1, x0, x1, x2, x3);
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < ROWS; ++j) {
++        if (j >= nrow) break;
++        const float v = wsum(acc[j]);
++        if (lane == 0) y[(size_t) s * C + base + j] = v;
++    }
++}
++
+ // ---- grouped: an expert's rows read once for every token that picked it (a verify window's few tokens)
+ 
+ // a warp's dots of one row (blocks of `type`) with n <= N_CAP inputs (each K values, F32 or FP16 rows in global memory)
+@@ -7853,11 +7915,13 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t
+ // (IK2_TUNE: the flag the dots read - a __constant__ set once from the host; the dots' read of it is a uniform,
+ //  cached load the compiler hoists out of their loops)
+ // (IK2_E4LUT: the scale table filled from the decode itself, then the flag that makes the dots read it)
++static int g_e4lut_host = 0;   // (IK2_EXPC: the host's copy - the kernel variant is chosen at launch, not by a predicate)
+ void set_e4lut(int on) {
+     float t[256];
+     for (int i = 0; i < 256; ++i) t[i] = ue4m3((uint8_t) i);   // (the host build of the same inline: no second formula)
+     cudaMemcpyToSymbol(c_e4m3, t, sizeof t);
+     cudaMemcpyToSymbol(g_e4lut, &on, sizeof on);
++    g_e4lut_host = on;
+     check("set_e4lut");
+ }
+ void e4lut_probe(unsigned* d_out) {
+@@ -8363,6 +8427,16 @@ bool expa_on() {
+     return v;
+ }
+ 
++// (IK2_EXPC: the down kernel's activation decoded once for the block's rows, and its scale path chosen at compile
++//  time so the disabled side does not issue.  Default off; unset, the kernel above is launched unchanged.)
++bool expc_on() {
++    static const bool v = [] {
++        const char* e = std::getenv("IK2_EXPC");
++        return e != nullptr && std::atoi(e) != 0;
++    }();
++    return v;
++}
++
+ void experts_gate_up_swiglu_t1(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
+                                const float* x, int C, int F, const float* sg, const float* su, float gcap,
+                                float ucap, uint16_t* h, cudaStream_t s) {
+@@ -8387,7 +8461,14 @@ void experts_down_t1(const uint8_t* const* blob, int S, int ty_down, size_t off_
+         if (expb_on())
+             experts_down_nvfp4b_kernel<kExpaRowsDown><<<g, kExpaWarps * 32, 0, s>>>(blob, off_down, h, C, F,
+                                                                                     mv_row_bytes(ty_down, F), y);
+-        else
++        else if (expc_on()) {   // (IK2_EXPC: the same rows, the activation decoded once, the scale path a constant)
++            if (g_e4lut_host)
++                experts_down_nvfp4_exc_kernel<kExpaRowsDown, true><<<g, kExpaWarps * 32, 0, s>>>(
++                    blob, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
++            else
++                experts_down_nvfp4_exc_kernel<kExpaRowsDown, false><<<g, kExpaWarps * 32, 0, s>>>(
++                    blob, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
++        } else
+             experts_down_nvfp4_kernel<kExpaRowsDown><<<g, kExpaWarps * 32, 0, s>>>(blob, off_down, h, C, F,
+                                                                                   mv_row_bytes(ty_down, F), y);
+         check("experts_down_t1");
+diff --git a/src/ik2/ik2_main.cu b/src/ik2/ik2_main.cu
+index 1f3e9adb..d1805090 100644
+--- a/src/ik2/ik2_main.cu
++++ b/src/ik2/ik2_main.cu
+@@ -6249,6 +6249,13 @@ int main(int argc, char** argv) {
+         std::printf("expert Step B: rows in flight over a shared x, FMA dots (IK2_EXPB)%s\n",
+                     exa ? "" : " - inert without IK2_EXPA=1 (the kernels it changes are EXPA's)");
+     }
++    if (getenv("IK2_EXPC") && std::atoi(getenv("IK2_EXPC"))) {   // (IK2_EXPC: the down GEMV's x decode and scale path)
++        const bool exa = getenv("IK2_EXPA") && std::atoi(getenv("IK2_EXPA"));
++        const bool lut = getenv("IK2_E4LUT") && std::atoi(getenv("IK2_E4LUT"));
++        std::printf("expert Step C: the down activation decoded once, ue4m3 by %s (IK2_EXPC)%s\n",
++                    lut ? "the constant table" : "the bit decode",
++                    exa ? "" : " - inert without IK2_EXPA=1 (the kernel it changes is EXPA's)");
++    }
+     if (getenv("IK2_HEADQ") && std::atoi(getenv("IK2_HEADQ"))) {   // (IK2_HEADQ: the head's Q5_K GEMV, 4 rows a warp)
+         k::set_headq(1);
+         std::printf("head Q5_K GEMV: 4 rows a warp, all lanes live (IK2_HEADQ)\n");
