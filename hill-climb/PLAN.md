@@ -2628,3 +2628,174 @@ connections, no `maya-ik2.exe` process existed, GPU used 1,905 MiB (desktop), fr
 gate therefore could not be met as written (the card's ceiling here is ~6.1 GiB with the desktop loaded); no server was
 stopped, none was started, and the remote one was left untouched. Config `maya-inkling-2-mini.json` untouched, md5
 still `B745DBD467556E262B009AE45C0A1BE8`.
+
+### Expert GEMV re-audit after EXPA/EXPB (2026-12-02, Windows)
+
+Read-only audit of `C:\LLM models\project-maya` @ `ik2-tuned` (`97415ace`, tree `24d94097`), binary `build\Release\maya-ik2.exe` (10,881,024 B, 2026-12-02 16:12), live config `maya-inkling-2-mini.json` (`IK2_EXPA=1`, `IK2_EXPB` **unset**, `IK2_XGLOBAL=1`, `IK2_E4LUT=1`, `IK2_KT_WARPS=4`, `IK2_CPU_FRAC=0.5`). No build, no engine start, no config touch, no push; the lab box was not contacted. Tools: `cuobjdump -res-usage` / `-sass -fun` from CUDA 13.3. `nsys` is unusable here (known, not retried).
+
+The November audit priced a decode expert path whose NVFP4 kernels (`IK2_EXPA`) were still unshipped. They are shipped and live now, so this re-derives what each format actually launches, reads the SASS of *that* kernel, and re-prices the three follow-ups against bytes and issue rate rather than against instruction counts alone.
+
+**Geometry (GGUF header, parsed): 48 layers; `block_count` 48 but only 24 carry MoE tensors (`blk.0..23.ffn_*_exps`); `embedding_length` C = 2304, `expert_feed_forward_length` F = 1152, `expert_count` 128, `expert_used_count` 8; `num_loops` 3 with `loop.core_start` 6 / `loop.core_end` 18.** That last field is the thing the November audit did not have: the 12 core layers (6..17) are executed **three times per token**, so the per-token visit count is 36 + 12 = **48 layer-visits**, and the format mix weighted by visits is not the format mix weighted by tensors.
+
+| kind | layers | type | visits/token |
+|---|---|---|---|
+| gate_up | 5,6,7,8,9,10,11,13,14,15,16,17 | NVFP4 (11 core ×3, +1) | **34** |
+| gate_up | 4,12,18,22,23 | IQ3_XXS (12 is core ×3) | 7 |
+| gate_up | 1,2,3 | IQ2_S | 3 |
+| gate_up | 0 | IQ2_XS | 1 |
+| gate_up | 20,21 | IQ3_S | 2 |
+| gate_up | 19 | Q3_K | 1 |
+| down | 0..19 | NVFP4 (12 core ×3, +8) | **44** |
+| down | 20..23 | IQ4_NL | 4 |
+
+So by visits NVFP4 carries **70.8 pct of gate_up** (not 50 pct) and **91.7 pct of down**; the generic formats are 29.2 pct / 8.3 pct of visits.
+
+#### 1. What launches at T = 1
+
+`S` at T = 1 is `T x K = 8` slots, so every dispatch below is on `S = 8`.
+
+| # | call site | condition | instantiation that runs | why this one |
+|---|---|---|---|---|
+| 1 | `ik2_main.cu:5202-5204` | `T == 1` | `experts_gate_up_swiglu_t1` | decode takes the `_t1` entry, not `_g` / `_mem` |
+| 2 | `ik2_main.cu:5210-5212` | `T == 1` | `experts_down_t1` | same |
+| 3 | `ik2_kernels.cu:8369-8376` | `expa_on() && ty_gate == kNVFP4 && ty_up == kNVFP4` | `experts_gate_up_swiglu_nvfp4_kernel<kExpaRowsGu = 2>` (line 8375) | `IK2_EXPA=1`; `expb_on()` false because `IK2_EXPB` is unset, so the `..._nvfp4b_kernel<2>` at 8372 is dead code here |
+| 4 | `ik2_kernels.cu:8385-8391` | `expa_on() && ty_down == kNVFP4` | `experts_down_nvfp4_kernel<kExpaRowsDown = 4>` (line 8391) | same; `..._nvfp4b_kernel<4>` (8388) not selected |
+| 5 | `ik2_kernels.cu:8380` → `8419-8427` | generic gate_up, `S <= 8 && !kt_wide_blocks()` | `experts_gate_up_swiglu_kernel<4,2>` | `IK2_KT_WARPS=4` ⇒ `kt_wide_blocks()` false (8203-8219), so the `<8,1>` branch at 8423 is not taken |
+| 6 | `ik2_kernels.cu:8396` → `8221-8226` | generic down, `S = 8 > 4` | `experts_down_kernel<4,4>` | the `<8,1>` / `<4,2>` arms need `S <= 4` |
+
+The `_g` pair on `group_route` (`ik2_main.cu:5192-5196`) is **not** reached: `pk_groups = g_group && g_group_exp && T > 1` (`ik2_main.cu:5079`), so at T = 1 it is false and the code falls through to the `S`-slot path at 5200+. Likewise `experts_*_mem` is the `group_route` variant (`ik2_main.cu:4042-4044`). Inside the token path the `g_mv && S <= 64` gate (`ik2_main.cu:4885`) is true (8 ≤ 64), which is the branch that contains 5200-5216 — the same branch that was audited in November; what changed is only which kernels items 3-4 select.
+
+Inside `experts_gate_up_swiglu_kernel`, the per-row pair takes `row_dot_pair` → `row_dot_2` (`ik2_kernels.cu:4252-4253`) because `ty_gate == ty_up` for all 24 layers (one fused tensor), and `xg` is false (`tune_xglobal() && ty_gate == kNVFP4 && ty_up == kNVFP4`, 4237), so the generic path still stages `x` into shared and barriers. `row_dot_2` (`3793`) already reads `x` **once for both rows of the pair** — the "row amortisation" the lab's `_fmt` attempt was missing is present at pair granularity.
+
+Formats inside the generic kernels: `row_dot_2`'s chain is NVFP4 / Q8_0 / Q6_K / Q5_K / IQ3_XXS|IQ4_XS (`3796-3815`, `3948-3960`) then `sub32_dot` (`3438`); IQ3_XXS has its own helper (`3358`), IQ4_NL / Q3_K / IQ2_S / IQ2_XS / IQ3_S go through `sub32_dot` (3457, 3468, 3513, 3538). Note `g_tune_fma = 0` (`3019`, no `IK2_FMA` in the live env), so every `sdot4_u8`/`dot_u32_f4` in the generic path takes the **non-FMA** form (9 arithmetic ops per 4 values instead of 8).
+
+#### 2. SASS of the kernels this binary launches
+
+`cuobjdump -res-usage` (exact), and the hot loop of each kernel measured between its own back-edge. `instr/weight` is warp-instructions per weight value, i.e. per-lane instructions.
+
+| kernel | REG | STACK | SHARED | blocks/SM | warps/SM | instr / sub-block | instr/weight |
+|---|---|---|---|---|---|---|---|
+| `experts_gate_up_swiglu_nvfp4_kernel<2>` | 63 | 0 | 0 | 8 (reg), 67 pct | 32 | **342 / 32 val** | **10.7** |
+| `experts_down_nvfp4_kernel<4>` | 52 | 0 | 0 | 9 (reg), 75 pct | 36 | **181 / 16 val** | **11.3** |
+| `experts_gate_up_swiglu_kernel<4,2>` | 102 | 16 B | 10,352 B dyn | 4 (reg), 33 pct | 16 | all formats inlined | 4.6-6.4 (below) |
+| `experts_down_kernel<4,4>` | 142 | 16 B | 5,168 B dyn | **3 (reg), 25 pct** | 12 | all formats inlined | — |
+| `experts_down_kernel_lb4<4,4>` | 118 | 16 B | 5,168 B dyn | 4 (reg), 33 pct | 16 | (unused here) | — |
+| `experts_gate_up_swiglu_nvfp4b_kernel<2>` | 84 | 0 | 0 | 5 (reg), 42 pct | 20 | (EXPB, unused) | — |
+| `experts_down_nvfp4b_kernel<4>` | 80 | 0 | 0 | 6 (reg), 50 pct | 24 | (EXPB, unused) | — |
+
+Blocks/SM are from the register file at sm_86 (65,536 regs, 1,536 threads, 48 warps, 100 KB smem) with 8-register warp allocation granularity; `__launch_bounds__(128, 4)` is satisfied by all four EXPA kernels, so the bound is not what decides occupancy — the register count is. The generic `experts_down_kernel<4,4>` is the one kernel here that is genuinely register-limited at **3 blocks / 12 warps / 25 pct**.
+
+Instruction mix, hot loops, exact from `-sass`:
+
+| | gate_up NVFP4 `<2>` (342) | down NVFP4 `<4>` (181) |
+|---|---|---|
+| FFMA | 50 | 25 |
+| FMUL/FADD | 30 | 15 |
+| F2F/HADD2 | 32 | 32 |
+| I2F | 2 | 1 |
+| PRMT | 16 | 8 |
+| LOP3 | 79 | 40 |
+| SHF | 28 | 13 |
+| IALU (IADD3/IMAD/LEA) | 76 | 30 |
+| LDG.32 | 6 | 3 |
+| LDG.128 | 4 | 2 |
+| LDC | 2 | 1 |
+| ISETP / CTRL / MOV | 17 | 11 |
+| *of which predicated `@!P` (never executes, still issues)* | 4 | **20** |
+
+Two findings here are worth more than the rest of the table:
+
+- **The down kernel spends 32 of its 181 instructions (18 pct) decoding `x`.** It reads `h` as 16 FP16 halves (`LDG.128` ×2 = 32 B per lane per sub-block) and converts them with `HADD2.F32 Rx, -RZ, Ry.H0_H0` / `.H1_H1` — 16 instructions per 16 values, twice over because `u32_to_f2` is two `HADD2`. The generic down kernel does not pay this: it stages `xs` as float in shared once per block. With `ROWS = 4` the same 16 halves are re-converted for every row the warp takes. This is the mechanism behind EXPA's measured +6.0 pct shallow / −2.0 pct deep: the specialised kernel wins the shared staging and the occupancy (75 vs 25 pct) and loses it again to two instructions per weight of FP16 decode.
+- **`IK2_E4LUT=1` is compiled as predication, not a branch.** `ISETP.NE P2, PT, RZ, c[0x3][0x408]` then ~20 `@!P2` instructions computing the ue4m3 scale from bits, plus the one `LDC` that the LUT actually takes. Both paths issue; 11 pct of the down loop is dead work.
+
+Load profile (per 32-value sub-block of weights, from the SASS):
+
+| format | weight loads | B fetched / B needed | notes |
+|---|---|---|---|
+| NVFP4 down | 3 × `LDG.E.CONSTANT` (U32) per 16 val | 9 B / 9 B | scale word shared by 4 lanes; 4 lanes cover one 36-B block, ~75 pct sector use |
+| NVFP4 gate_up | 6 × `LDG.E.CONSTANT` (U32) per 32 val | 18 B / 18 B | gate + up, same pattern |
+| IQ4_NL | 4 × `LDG.E.U32` + 1 × `LDG.E.U16` | 18 B / 18 B | 18-B stride forces 4 separate 4-B loads |
+| IQ3_XXS | 2 × U32 (qs) + 1 × U32 (signs/scale) + 4 × `LDC` (grid) | 98 B / 98 B | grid in constant memory |
+| Q3_K | 8 × U32 (qs) + 4 × U32 (hmask) + 2 × U8 | 110 B / 110 B | worst load count of the set |
+| IQ2_S / IQ2_XS / IQ3_S | 4-8 × U32 + 4 × `LDC` (grid) | 82 / 74 / 110 B | signs from grid + sign byte |
+
+There is no byte storm in any of them: `LDG.U8` appears 556 times in `experts_down_kernel<4,4>` and 744 times in the gate_up kernel, but those are the *unaligned* `ld4u` fallback (4 × U8 replacing 1 × U32), dead for these tensors because every row is 4-aligned at these dimensions. The November conclusion on this point stands.
+
+Per-format instruction counts (per 32-value sub-block, source-counted with the SASS-calibrated primitives — `dot_u32_f4` / `sdot4_u8` = 12 instructions per 4 values in the non-FMA default, `iq4nl_lut4` = 12 per 4 values):
+
+| format | instr / 32 values | instr/weight | sub-block bytes/weight | instr/byte |
+|---|---|---|---|---|
+| IQ4_NL | ~206 | 6.4 | 0.5625 | 11.4 |
+| IQ3_S | ~160 | 5.0 | 0.4297 | 11.6 |
+| IQ3_XXS | ~155 | 4.8 | 0.3828 | 12.5 |
+| Q3_K | ~148 | 4.6 | 0.4297 | 10.7 |
+| IQ2_XS | ~125 | 3.9 | 0.2891 | 13.5 |
+| IQ2_S | ~118 | 3.7 | 0.3203 | 11.6 |
+| **NVFP4 (measured)** | **181 / 16 = 362 / 32** | **11.3** | 0.5625 | **20.1** |
+
+**The generic formats are not the instruction-heavy ones.** IQ4_NL needs 6.4 instr/weight to NVFP4's 11.3, and 11.4 instr/byte to NVFP4's 20.1. This is the opposite of the November framing ("generic = 4.0 instr/weight vs NVFP4 1.9"): that pair counted only the dot kernels, and the 1.9 figure is not what this binary's EXPA loop actually issues. The SASS says the specialised NVFP4 kernel is the *most* instruction-hungry per byte of any format in the build, and it is still the fastest, because nothing here is issue-bound.
+
+Bound classification (38 SMs, 4 warp-issue/cycle, 1.70 GHz ⇒ **258 G warp-instr/s**; DRAM 448 GB/s ⇒ 336 GB/s at the ~75 pct sector efficiency these reads achieve):
+
+| kernel | issue floor | byte floor (VRAM) | verdict |
+|---|---|---|---|
+| gate_up NVFP4 `<2>` | 510 M warp-instr = **1.98 ms** | 812 MB = 2.4 ms | neither; stream-bound |
+| down NVFP4 `<4>` | 330 M = **1.28 ms** | 526 MB = 1.6 ms | neither; stream-bound |
+| generic gate_up `<4,2>` (14 visits) | 84 M = **0.33 ms** | 221 MB = 0.66 ms | neither |
+| generic down `<4,4>` (4 visits) | 17 M = **0.07 ms** | 48 MB = 0.14 ms | neither |
+
+Whole expert path: **940.7 M warp-instructions ⇒ 3.64 ms issue floor; 1,607 MB ⇒ 4.78 ms at VRAM peak.** Measured deep token is 40.3-41.5 ms. The path runs at ~9 pct of issue capacity and ~9 pct of DRAM, so neither the instruction mix nor the register/occupancy numbers can be the binding constraint. The only thing that reproduces 40.3 ms is **bytes ÷ 40 GB/s**.
+
+#### 3. Weighted ms/token
+
+Per-token expert bytes, from the header's block sizes and the visit counts above (8 experts per visit):
+
+| class | visits | MB/token | pct bytes | instr/weight | ms if issue-bound | ms at 40 GB/s (derived) |
+|---|---|---|---|---|---|---|
+| gate_up NVFP4 | 34 | 812.2 | 50.5 | 11.3 | 1.98 | 20.3 |
+| down NVFP4 | 44 | 525.5 | 32.7 | 11.3 | 1.28 | 13.1 |
+| gate_up IQ3_XXS | 7 | 113.8 | 7.1 | 4.8 | 0.17 | 2.85 |
+| down IQ4_NL | 4 | 47.8 | 3.0 | 6.4 | 0.07 | 1.20 |
+| gate_up IQ2_S | 3 | 40.8 | 2.5 | 3.7 | 0.057 | 1.02 |
+| gate_up IQ3_S | 2 | 36.5 | 2.3 | 5.0 | 0.052 | 0.91 |
+| gate_up Q3_K | 1 | 18.2 | 1.1 | 4.6 | 0.024 | 0.46 |
+| gate_up IQ2_XS | 1 | 12.3 | 0.8 | 3.9 | 0.020 | 0.31 |
+| **total** | 48 | **1,607.1** | 100 | — | **3.64** | **40.2** |
+
+"ms at 40 GB/s" is the byte share of a 40.3 ms token; it assumes uniform transport cost per byte, which the aggregate figure forces (see the reconciliation below). Generic formats are 16.8 pct of the bytes ⇒ ~5.9 ms of the token, not the ~70 pct share the November lab estimate gave.
+
+**Reconciliation with 40.3-41.5 ms.** 1,607 MB / 40.3 ms = **39.9 GB/s** aggregate, i.e. exactly the ~41 GB/s "effective stream rate" measured earlier (1.13-1.04 GB in 27.8 ms on the older, 384-pick accounting). The arithmetic closes only if the bytes do not all come from one place: `IK2_CCACHE=1` copies misses in, so a fraction of the picks is VRAM-resident and the rest crosses PCIe 4.0 ×16 (31.5 GB/s theoretical, ~25 GB/s practical). One equation, two rates:
+
+| PCIe share of expert bytes | predicted token |
+|---|---|
+| 40 pct | 28.6 ms |
+| 50 pct | 34.5 ms |
+| **55 pct** | **37.5 ms** |
+| **60 pct** | **40.5 ms** |
+| 70 pct | 46.4 ms |
+
+So **~55-60 pct of the 1.6 GB/token is being copied over the link**, and that is 34-38 ms of the 40.3. Two readings are possible and this audit cannot separate them without a counter the engine does not print (`serve/server.py:1709-1710` parses no expert hit/miss stat): either the tier's hit rate is low (~40 pct) on this 512 MB budget, or the 41 GB/s is a VRAM random-access limit and almost nothing is PCIe. The first is far more likely — 8 GB total, 512 MB of expert room, and a 24-layer × 128-expert working set of ~1.7 GB per token — but it is an inference, not a measurement, and the two readings imply very different follow-ups. **The one line that would settle it is bytes-copied per token, and it is not in the build.**
+
+If instead the generic classes were paying the lab's 4.2× per-byte penalty, their 269 MB would cost ~24 ms and the total could not be 40.3 ms. So **the 4.2× generic penalty does not appear on the served Windows path** — at 40 GB/s the generic kernels have 6-16× instruction headroom over what the stream asks of them, and the aggregate rate leaves no room for a per-format penalty of that size. That number is a VRAM-resident microbenchmark property, not a served-path property.
+
+#### 4. The three follow-ups, priced
+
+**(a) Enable `IK2_EXPB` here — NO.** Committed (`c90ead2a`), inert without EXPA, and measured on this box at +0.8 pct shallow / flat deep. The SASS says why it cannot do better than flat: `experts_down_nvfp4b_kernel<4>` is REG **80** (6 blocks, 24 warps) against the plain kernel's REG **52** (9 blocks, 36 warps), and `..._nvfp4b_kernel<2>` is REG **84** (20 warps) against **63** (32 warps). On a latency/transport-bound box, a third fewer warps in flight is the wrong direction, and Step B's dots are `nvfp4_sub_dot_fma` — a different summation order, so it *also* spends the bit-exact identity that EXPA keeps. Expected: **0.0 ms, −0.2 ms risk.** Not worth a numeric change.
+
+**(b) Step B's rows-inside-out on the generic formats (4 IQ4_NL down, 5 IQ3_XXS gate_up) — NO.** The lab's `_fmt` lost because it re-read `x` per row with no amortisation; the b-style inversion would fix that, and `row_dot_2` already amortises `x` across the gate/up pair anyway. But the inversion only removes instructions and LDS traffic, and the generic classes' entire issue floor is **0.39 ms** (84 M + 17 M warp-instructions) against **5.9 ms** of bytes. Even a perfect instruction count saves ≤0.2 ms, and an inversion would not touch the 269 MB. **Expected: 0.0-0.3 ms.** The lab verdict survives, for a stronger reason than it had then.
+
+**(c) Load widening / ue4m3 scale LUT — NO, ≤0.4 ms total.** Three parts, all priced:
+- *Hoist the ue4m3 mode out of the loop* (`IK2_E4LUT` is a `__constant__` read compiled as predication): 20 of 181 instructions in the down loop, 4 of 342 in gate_up ⇒ ~41 M warp-instructions ⇒ **0.16 ms**.
+- *Widen the weight loads*: NVFP4 already fetches 9 B per 16 values with ~75 pct sector use; a per-lane 128-bit block read and shuffle would take that to ~100 pct, but it changes *sectors*, not bytes — nothing is saved over a copy engine that moves whole lines. **0.0-0.2 ms**, and only if the path is VRAM-sector-bound.
+- *Kill the FP16 `x` re-decode in the down kernel* (32 `HADD2` per 16 values, re-done for each of 4 rows): ~18 pct of the down loop ⇒ 59 M warp-instructions ⇒ **0.23 ms**.
+- Load widening for IQ2_S/IQ2_XS/IQ3_S/Q3_K (the November item, "0.2-0.4 combined"): unchanged and still not worth 3-4 days — those formats are 4.8 pct of the bytes.
+
+#### 5. Verdict
+
+**Instruction-level headroom in the expert path on this box is closed.** The whole path issues 940.7 M warp-instructions per token — 3.64 ms at 258 G/s — and moves 1,607 MB, which at the measured 40 GB/s is 40.2 ms. Any change that only removes instructions, registers or predicated-off work is buying against a 3.6 ms budget that is already 11× slack. Summing the best case of everything in (a), (b) and (c): **≤0.6 ms/token, i.e. below the 1 ms bar and below this box's run-to-run spread.** Nothing in that set touches the 1.6 GB.
+
+What *is* worth ≥1 ms is bytes and where they come from: at the 55-60 pct PCIe share that the arithmetic requires, **each 100 MB/token moved from the link into VRAM is worth 100/25 − 100/336 = 3.7 ms**, so ~11 ms sits in 300 MB of extra residency. I would not build that as a kernel change. I would build, first, the one-line counter that makes the diagnosis measurable — bytes copied and experts hit/miss per token, printed beside the existing per-request line — because the entire ≥1 ms case rests on an inferred 55-60 pct PCIe share that no number in the build currently reports. Second, and only if the counter confirms it, a residency change (the tier is 512 MB because 64 MB was the exit-3 stall and the card is at zero headroom); the arithmetic says a 768 MB-1 GB tier is worth 8-15 ms/token, which is 20-35 pct, and it is the only item on this list of that size. Third, the occupancy fix for `experts_down_kernel<4,4>` (142 → 118 regs, 3 → 4 blocks, 12 → 16 warps) is already in the tree as `experts_down_kernel_lb4`, behind `IK2_DOWNREG=1` (`ik2_kernels.cu:7834-7846`), which is off in the live env; turning it on costs one env key and is worth **0.1-0.15 ms** if the IQ4_NL path is latency-limited at 12 warps — noise, but free.
+
+Explicitly: the 3.64 ms issue floor, the 1,607 MB, the 40.2 ms byte figure and the per-class ms column are **arithmetic on measured inputs** (SASS instruction counts, header block sizes, visit counts). The 55-60 pct PCIe share is an **inference from the two-rate reconciliation** and is the one number a single instrumented run would overturn or confirm. If it turns out the bytes are all VRAM-resident and 40 GB/s is a random-access ceiling, then the byte floor is not 448 GB/s but ~40, the expert path is worth ~35 ms of layout work (coalescing the 4-lane-per-block NVFP4 reads into full 128-B lines), and the verdict inverts — which is exactly why the counter comes before the kernel.
+
+*State:* `src/`, `tests/`, `cmake/` untouched; `git status --short -- src tests cmake` empty. No build, no engine, no config edit, no push. Records: this section; ledger row `win-expert-audit-2`.
