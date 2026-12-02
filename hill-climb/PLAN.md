@@ -2912,3 +2912,38 @@ What that measurement buys is calibration, and it is worth more than the 0.9 pct
 - **The down kernel's issue floor is 1.28 ms of a 27-34 ms token.** Even a *perfect* down kernel — zero instructions — could not reach 1 pct at 34 ms. The 20.6 pct cut converted at 0.25 ms, which is precisely what `1.28 ms × 20.6 pct` predicts, so instruction count still converts one-for-one. But there is nothing there to win: the whole expert path's issue floor is 3.64 ms and both NVFP4 kernels are already at 8.98-10.7 instr/weight, with 16 of those instructions per sub-block being the e2m1 weight decode and 16 the FFMAs that are the arithmetic.
 - **The gate_up kernel is the bigger half and was not touched.** 510 M of the 941 M warp-instructions (54 pct against down's 35 pct), 342 instructions per 32 values. Its activation is already F32 (no `u32_to_f2`, so mechanism 1 has nothing to hoist there) and it has only 4 predicated instructions (mechanism 2 is worth 1.2 pct of that loop). A next step there would have to be structural — the swiglu and the 79 LOP3 of e2m1 unpacking — not the two cheap wins, and it would still be priced against a 1.9 ms floor.
 - **Neither the link nor the instruction count explains the token.** 1,607 MB of expert reads at 54 GB/s is ~30 ms, the issue floor is 3.6 ms, and the measured token is 27-34 ms. Whatever sets the rate is the GEMV's *achieved* 54 GB/s — 12 pct of peak, from 9-36 warps of dependent 36-byte-block reads — i.e. memory-level parallelism and access shape, not instructions and not the link. That is the only remaining >= 1 ms item in the expert path, and it is a different piece of work from either of these two.
+
+#### Expert GEMV STEP 0: the 54 GB/s was an accounting artefact, and the pattern is flat (2026-12-02, Windows)
+
+STEP 0 only - hypothesis test, nothing built, nothing shipped, `src/` untouched. The lever this was supposed to be (more loads in flight, a wider access shape) is not there, and the reason is that the premise's headline number was wrong.
+
+**The 54 GB/s was expert bytes divided by the whole token.** 1,607 MB / 29.7 ms assumes the expert reads are the only thing running. They are not. Measured directly by ablation - the two expert launches removed from the T = 1 path, everything else in the layer left alone, live env, 65-id prompt, `--gen 256 --eos 1000000`, 4 interleaved rounds:
+
+| arm | tok/s | ms/token |
+|---|---|---|
+| control | 35.20 / 36.39 / 36.72 | 28.41 / 27.48 / 27.23 |
+| **both expert launches removed** | 49.95 / 52.84 / 51.24 | 20.02 / 18.93 / 19.52 |
+
+**The two expert kernels cost 7.96 ms/token (median; 8.22 ms mean of the three pairs) - 29 pct of a 27.5 ms token, not 100 pct of a 29.7 ms one.** 1,607 MB / 7.96 ms = **202 GB/s, 45 pct of the 448 GB/s peak**, against the 54 GB/s (12 pct) the audit carried. The remaining 19.5 ms of the token is everything else - attention, the head, the combine, the launches - and that is where the other 71 pct of the time is.
+
+**Is it an MLP limit? No: bandwidth is flat as independent loads in flight rise.** A probe that reproduces the exact shape (a lane owns a 16-value sub-block, four sub-blocks share one 36-byte block, so a warp's 32 lanes walk 8 consecutive blocks at a 36-byte stride), 512 MB in VRAM, 36 warps/SM (the kernel's own occupancy), total bytes held constant so the ILP levels are comparable:
+
+| shape | ILP | ms | GB/s (36 B/blk) | pct of 448 |
+|---|---|---|---|---|
+| narrow, the shipped 3 x u32 | 1 | 1.273 | **421.6** | 94.1 |
+| | 2 | 1.271 | 422.4 | 94.3 |
+| | 4 | 1.305 | 411.3 | 91.8 |
+| | 8 | 1.388 | 386.7 | 86.3 |
+| wide, V1's 48-B aligned window | 1 | 1.268 | 423.3 | 94.5 |
+| | 2 | 1.268 | 423.3 | 94.5 |
+| | 4 | 1.286 | 417.5 | 93.2 |
+| narrow at 8 warps/SM | 1 / 2 / 4 / 8 | 1.29-1.27 | 415.1 / 421.5 / 423.2 / 422.1 | 93-94 |
+| dense coalesced float4 stream, same occupancy | - | 1.27-1.35 | 398-421 | 89-94 |
+
+**Flat within ±3 pct from ILP 1 to 8, and flat from 8 warps/SM to 36.** The 36-byte stride pattern saturates DRAM at **94 pct of peak with a single dependent load chain**, and it does so at a quarter of the occupancy. There is no outstanding-load shortage to fix, so V2 (a second address stream per warp) and V3 (prefetch depth 2 across sub-blocks) have nothing to buy - the ILP sweep *is* that experiment. V1 is neutral by construction: the 48-byte window adds 12 bytes per block that land in the same 32-byte sectors the narrow pattern already requests (the wall time is identical, 1.268 against 1.273 ms, while "traffic" reads 564 GB/s against 421), so a wider load changes neither transactions nor bytes - it only moves bytes that were already being fetched.
+
+**Why the kernels are at 202 GB/s when the pattern alone does 421.** They are between two ceilings, and the instruction one is the binding one: the down kernel issues 143.75 warp-instructions per 288 B (2.0 B per warp-instruction ⇒ 517 GB/s at 258 G instr/s), gate_up 342 per 576 B (1.68 B/instr ⇒ 434 GB/s). 202 GB/s is 40-47 pct of that - the normal mixed load-and-arithmetic regime - and the EXPC round already showed the instruction term converts one-for-one (20.6 pct fewer instructions in the down kernel = 0.26 ms, exactly its 1.28 ms issue floor times 20.6 pct). So the expert path is neither memory-limited nor MLP-limited; it is at its arithmetic, and the arithmetic is at 8.98-10.7 instr/weight with 16 of those per sub-block being the e2m1 decode and 16 the FFMAs.
+
+**Verdict: STOP, per STEP 0's own rule.** The ladder (V1 aligned 48-B window, V2 two address streams, V3 prefetch depth 2) prices at zero, because the hypothesis it was written against - 54 GB/s, 12 pct of peak, latency-bound - is not true of this box. Nothing was built, no `IK2_EXPD` gate exists, the tree is at `eda57f17`, and `build\Release\maya-ik2.exe` is rebuilt to 10,881,024 B with the pre-change copy at `maya-ik2.pre-expd.exe`; identity re-checked on it (greedy `7c90ec21…`, NLL 4.761659 / PPL 116.9398) and `ik2_kernels_test` all passed with `IK2_EXPD` unset and set. Probe source kept at `hill-climb/expd-probe.cu`.
+
+What this changes for the next piece of work: **the expert GEMVs are 8.0 ms and 29 pct of the token, already at 202 GB/s.** The 19.5 ms that is not expert weights is now the only place a >= 1 ms win can come from on this box, and the audit trail says what is in it - the head (2.2-3.3 ms), the combine and conv, the 96 launches a token, and the attention at depth. Two caveats on the 7.96 ms, stated rather than buried: the ablated arm runs on stale activations, so its downstream kernels may be marginally faster or slower than a real token's (the sign of that error is unknown, but the ablated arm is the faster one, so 7.96 ms is if anything an upper bound on the expert cost, which pushes 202 GB/s up, not down); and the probe reads a synthetic 512 MB VRAM buffer, so it is the pattern's ceiling, not the kernel's achieved rate against the staging pools.
