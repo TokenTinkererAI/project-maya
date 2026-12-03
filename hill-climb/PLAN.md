@@ -3115,3 +3115,83 @@ Ran on `/home/lab/maya` (branch `lab-a2`, from `4e9c3903`) at the owner's order,
 
 Method notes: every ms/token computed as `seconds / measured tokens` from the same engine line (never a cached baseline); the lab is not bit-reproducible with the CPU lane on, so NLL means carry verdicts; downtime 3 h 26 min (22:47 -> 02:13:31) including two build cycles; the server was already DOWN when the lane started (nothing to stop), started at the end with `lab-serve-start.sh` (ready 22 s, `/v1/models` 200, chat 200, 0 strays). History: one local commit, amended once to carry the P clamp (no reset, nothing else touched).
 - Enabled on the lab: `IK2_AT4_P: "64"` added to the env block (22 keys; config md5 `0adbd0f6408838be50244522ea6c822d` -> `4e07a7f3fa1442609b4885c96c5401c9`, backup `maya-inkling-2-mini-lab.json.bak-pre-at4p`). Restart: stop 52 s, ready 25 s, engine env shows `IK2_AT4=1 IK2_AT4_P=64`, `/v1/models` 200, live chat 200 (32 tokens / 1.98 s, budget eaten by thinking as usual). Pushed: `e4e00d1f` + this records commit to `fork/ik2-tuned`.
+### Lab 2026-12-03: D3, D7, D11 - one inefficiency named, two closed by their own numbers
+
+Third lab round of the day (after D5/D1/D8). Branch `lab-a2` @ `e4e00d1f`, config md5 `4e07a7f3fa1442609b4885c96c5401c9` (22 keys) never edited; nothing committed; downtime 23.2 min.
+
+**D3 - the norms/residual row: 2.44-2.47 ms/token, launch-bound, closed.** Instrument `IK2_TOKPROF3` (event brackets inside the six host wrappers `rms`, `rms_f16`, `attn_res`, `attn_res_rms_f16`, `moe_combine_f32`, `moe_combine_conv`, `conv4_res`; 64-slot ring a group, `cudaEventQuery` poll on slot reuse, atexit print, no in-loop sync, 0 untimed calls), decode-only. Groups, shallow / 40k: rms 0.50 / 0.50 ms (98 calls), attn_res 0.99 / 0.98 (88), combine 0.30 / 0.29 (48), conv4_res 0.68 / 0.67 (192) = **2.47 / 2.44 ms of a 43.8 / 55.0 ms token (5.6 / 4.4 pct)** with 426 calls a token at ~5.7 us against a 0.1-0.4 us roofline (an rms over 2304 floats is 18 KB). Instrument cost measured either side +0.98 / +0.87 ms; group sum <= wall in both. Every group is launch-bound; the Windows 2.20/2.26 row transfers. Largest group (attn_res, 0.98) is under the 1.0 ms bar and the only fix is fusing ~426 tiny launches, not bit-exact by construction, and `IK2_FUSE` was already measured at +0.2 pct on this box - closed, instrument reverted (`tokprof3` strings 0).
+
+**D7 - CPU lane: 7 workers already optimal, lane is compute-bound, its NVFP4 rows are 2-4x slow.** `--threads 5/8/9` = 4/7/8 workers: 22.970 / **23.300** / 22.920 tok/s (per-expert 0.37-0.38 / 0.26-0.27 / 0.31-0.34 ms; queue 0.44-0.53 / 0.29-0.32 / 0.38-0.55). Knobs: `IK2_CPU_LAZY` is inert when FRAC>0, `IK2_CPU_MEAS` is a split policy, `IK2_CPU_BENCH` is the lane bench, `IK2_LANE_THREADS` belongs to lane parity (not this lane). Lane reached 1.0-1.3 experts a visit with queue under the link; split balanced. Ceiling from `IK2_CPU_BENCH` (4096 rows, 7 threads, GB/s of weight bytes): hand nvfp4 **3.92-7.49**, hand q3_K 12.97-13.26, hand iq4_nl 15.43-20.34 vs **ggml nvfp4 16.54-18.31**, ggml q3_K 11.98-12.77, ggml iq4_nl 15.95-19.25; box RAM 23.81 GB/s (1 thread) / **38.43 GB/s (7 threads)**. So NOT DRAM-bound (hot rows in the 8 MB L3 => XMP would not help), and the one real inefficiency is **our hand-written NVFP4 lane rows running 2-4x slower than ggml-cpu's on this CPU**; with NVFP4 ~60 pct of the gate/up bytes that is potentially ~1-2 ms/token. Named, not implemented (lane kernel build + bit-exact gate).
+
+**D11 - lookup drafting: gate FAILED.** No usable corpus on the box: `answers/` holds one 16,247 B streaming-text transcript with no ids, and the log has 5,208 `done:` counts without text; so the probe used the engine's own generated id streams on the lab's two real prompts (22 runs each). Acceptance per W/G: 40k-prompt family W=4 86.2/87.6/90.8, W=8 89.5/90.1/91.4, W=12 90.3/91.0/91.0 (no-candidate 8.3-8.6 pct); **208-token natural prompt W=4 25.1/25.1/25.1, W=8 16.1, W=12 9.9 (no-candidate 70.8-89.0 pct)**. Both families are single greedy samples repeated (22 runs at temperature 0 => one 128- and one 256-token sample), and the 40k figure is an artefact of low-entropy filler (6.0 pct unique, 2,463 of 2,500 sampled 8-grams distinct) - the drafter is echoing the prompt's phrasing. The natural prompt - the shape of a chat turn - gives **25.1 pct top-2, half the 50 pct gate**. Also: the mechanism already exists (`ik2_main.cu:4280 g_lookup`, "the prompt lookup (src/spec/suffix_drafter)") switched by `--drafting`, which the live engine runs as `off`; no config key needed, a launch flag. Verify-forward project closed on this evidence; if revisited the corpus must be real server transcripts with ids, ideally long-document requests (where the 40k shape suggests lookup has material, but that has not been measured on real documents).
+
+Deviations: the D3 instrument needed two build fixes (`g_s` is not visible from `ik2_kernels.cu`, and the first cut bracketed nothing until the stream was threaded through), so the groups are by host wrapper rather than a five-way split; D7's O_DIRECT model read gave 0.48 GB/s = the SATA SSD, not the lane's path (the lane reads the pinned 10.2 GiB in RAM), so the RAM bench is the ceiling; D11's gate is judged on the natural-prompt family and that is stated rather than buried. Machine time ~3.4 h.
+### Lab 2026-12-03 (second round): lane NVFP4 rows null, request-id capture live
+
+**A - the CPU lane's NVFP4 rows: NULL, reverted.** The 2-4x gap measured yesterday was **scalar vs AVX2 width, not layout or LUT**: the production entry `native_dot_rows()` (`src/kernels/cpu/native_expert.cpp:456`) takes ik2's hand row, and for NVFP4 that hand row is a scalar loop (the file's own comment says so), while the bench's "ggml" column is `ggml_vec_dot_nvfp4_q8_0` (`third_party/llama.cpp/ggml/src/ggml-cpu/ggml-cpu.c:295`, AVX2 dispatch of `quants.c:330`). Gate `IK2_LANE_NVFP4=1` (5 lines, default off) skipped the hand row for `GGML_TYPE_NVFP4` and reused ggml's dot.
+- **Exactness on real rows first**: 12 NVFP4 tensors (6 gate/up, 6 down) x 2 rows x 16 deterministic x-vectors = **384 values, max |hand - ggml| = 0, 0 differing**; the engine's own `cpu dot selftest: nvfp4 rel 0.00e+00` agrees.
+- `ik2_kernels_test` all passed both states; canonical identity `1c874e32e7023ab4` / 2.754963 / 15.720465 twice (FRAC=0 does not touch the lane, so that only proves the default binary is untouched).
+- **Speed: null.** Shallow 23.335 -> 23.330 tok/s (-0.02 pct); 40k 53.99 -> 54.04 ms/token (+0.10 pct). The lane's own per-expert line reads 0.24-0.28 ms in both arms: a ~3.8 MB expert row in 0.26 ms is ~14.6 GB/s a worker, i.e. **memory/latency bound with hot rows in L3** - which is why the bench's scalar-vs-AVX2 gap does not survive the real access pattern. Reverted (4 files), binary back to 27,023,088 B, tree clean. The keeper is the finding: the two dots are bit-identical on real NVFP4 rows, and the lane's NVFP4 cost is the access pattern, not the ALU.
+
+**B - real request ids: LIVE (`MAYA_LOG_IDS`), committed `b322618f`.** Ids were already in scope server-side: prompt ids as `ids` (`serve/server.py:4924`) and generated ids as `raw_ids.append(t)` in the token loop (~`:5071`), both live at the request's final `done` (~`:5351`) - no engine hook needed. `log_ids_record()` + `_log_ids_on()` append to `answers/ids-<YYYYMMDD>.jsonl` one record per finished request `{ts, model, prompt_tokens, cached_tokens, prompt_ids, completion_ids, finish}`, **ids only - no decoded text, no headers, no client address**; 256 MiB/day cap with one log line, a failed write prints and is swallowed, written once at the end (~1 ms) never per token. Enabled: `"MAYA_LOG_IDS": "1"`, config **22 -> 23 keys**, md5 `4e07a7f3â€¦` -> **`beec7e2ede94d1dbc42a6e962811775c`**, backup `.bak-pre-logids`.
+- Proof on 4 live requests (41 / 1,043 / 38 chars): `usage.prompt_tokens` 25 / 274 / 23, completion 48 / 64 / 32; record array lengths match exactly; a word-scan finds only field names; `model` came out null on the first three (a Service attribute that does not exist) and was fixed to fall back to the model id, re-proved with the fourth.
+- Simulator on the real records (`python3 /tmp/ngram_real.py answers/ids-*.jsonl`): W=4 15.6 pct, W=8 8.8, W=12 5.6 acceptance, no-candidate 82.5-93.8 pct - on **160 completion ids**, below the ~1,000 needed to be meaningful, so **no acceptance claim is made**. It points the same way as D11. Re-run the command once real traffic accumulates.
+
+Deviations: Task A's compare instrument needed three build fixes before compiling (`native_act_bytes_for` lives in `strata::kernels::cpu::â€¦`, and the helper had to be declared in `include/strata/â€¦/native_expert.hpp`); **the first Task 2 config edit inserted the key after a last key with no trailing comma and produced invalid JSON - the server refused to start (http 000) for ~30 s** until the comma was removed (lesson: when appending a key textually, add the comma to the PREVIOUS line); two start cycles in Task B instead of one. Downtime ~31 min total.
+### CAMPAIGN CLOSE 2 (2026-12-03): the full hill-climb result, both boxes
+
+Reported from measurements already in the record; nothing new run. Starts are the first *same-metric* reading of each campaign, not the oldest log line.
+
+#### Lab (GTX 1070 8 GB, sm_61, i7-7700K) - the serving box
+| metric | start | now | ratio |
+|---|---|---|---|
+| decode, shallow CLI | 18.0 tok/s (55.5 ms) | **23.30-23.34 tok/s (42.8-43.5 ms)** | +29 pct |
+| decode, 40k prompt | 107.0 ms/token | **53.6-54.0 ms** | 2.0x |
+| decode, 100k prompt | 170.5 ms/token | **66.8-67.6 ms** | 2.55x |
+| prefill, 100k prompt | 1,065 s (93.6 tok/s) | **415.5 s (239-241 tok/s)** | 2.56x |
+| whole 100k request | ~1,087 s | **~425 s** | 2.56x |
+
+What produced it, in order of contribution:
+1. **A2S** split decode attention (one block a K/V head sharing the row across R=3 heads): kernel 381.8 -> 117.3 us (3.26x), +3.2 pct shallow, **+36.4 pct at 20.7k**, and **2.05x at 99.7k** (170.5 -> 83.0 ms) with the needle verbatim.
+2. **A0 `IK2_SCFP16`** fp16 attention-score buffer (raises Tq, halves the per-block prefix re-unpack): **1,065 -> 710 s** prefill at 100k (+50 pct) for NLL +0.0134 and 37/511 argmax flips (prefill path only).
+3. **`IK2_SC_MB` 512** score budget: **710 -> 528 s** prefill (+29.5 pct more), decode flat (+0.10 pct) despite -20 pct tier.
+4. **PV split-K (`IK2_PVSK=4`)**: PV GEMM 171.7 -> 59.5 s, **528 -> 415.7 s** prefill (-21.3 pct), +0.0025 NLL over 4,096 tokens, 0/4095 flips.
+5. **EXPA** NVFP4 decode experts specialised for T=1: shallow 18.05 -> 21.33 tok/s, deep -8.2 ms (-12 pct).
+6. **HEADQ** (head 6.82 -> 4.44 ms, -35 pct, bit-exact) and **EXPB** (rows turned inside out over one x decode: -1.5 ms, +0.0074 NLL).
+7. **PROMOTE + the #1262-safer token path**: +7.5 pct over the promoted path's own predecessor (23.0 vs 21.4), restoring the pre-#1262 23.3.
+8. **AT4 + `IK2_AT4_P=64`**: the full-layer decode attention a lane a key, plus the split count at 64 (-1.05 ms/token at 40k, NLL -0.0039, neutral at 100k).
+9. **DOWNREG** (-0.74 ms), **CCACHE** (prefix restore, 2.11 -> 0.12 s TTFT on a hit), **KVLEND**, **cache bias 0.15 + tail skip 4** (defaults; the pair is +25.5 pct shallow / -25.7 pct at 40k for +0.0591 NLL).
+10. Six correctness fixes that came out of the campaign: tail-skip fill-slot OOB (long-prompt crash), the fatal-exit deadlock (a wedge that looked like an idle engine), the prefix cache restoring the *wrong* conversation's KV, the aborted-prefill uninterruptible pass, the 1-s disconnect hold, and the #1262 offload guard.
+
+#### Windows (RTX 3060 Ti 8 GB, sm_86) - the dev box
+| metric | start | now | ratio |
+|---|---|---|---|
+| engine, shallow CLI | 28.97 tok/s | **33.5-36 tok/s** (27.3-28.0 ms) | ~+17 pct |
+| engine, 54k prompt | 41.5 ms/token | **34.3-34.5 ms** | 1.21x |
+| served, dashboard page | 24.2-25.4 tok/s | **32.6-33.6 tok/s** | ~1.35x |
+| served, whole-run spread | 17.9-23.9 (stale exe) | **27-34** (box swings) | - |
+
+1. **Cache bias 0.15** as a code default: 28.97 -> 31.86 tok/s (+10 pct), NLL +0.028, top-1 identical over 2,558 scored positions.
+2. **Tail skip 4** default with the T=1 fast path: +2 pct, misses -45 pct, +0.031 NLL at T=1.
+3. **EXPA** NVFP4 expert kernels: 29.04 -> 30.78 tok/s (+6.0 pct) shallow, -2.0 pct deep; bit-exact.
+4. **PROMOTE** forced on the tree binary: +17 pct vs the tree binary without it (26.1 -> 31.6) - the swap is only cost-neutral with it.
+5. **ROOM_MB 64 -> 512**: the "prompt stuck / 2.2 tok/s" class was **zero free VRAM** - 120 stalls in 546 requests, worst 69.9 s, 7 engine deaths; after: **0 stalls in 13**, 268-637 MiB free. This was the single biggest user-visible fix on either box.
+6. **Dashboard CSS** (continuous streaming animations -> static indicators): page send 25.4 -> **32.6-33.6 tok/s**, renderer TaskDuration 1.11 -> 0.35 s. Paint volume was irrelevant; *any* running frame timeline cost ~7 tok/s.
+7. **Loop-guard pacing** (one token per engine token unless a loop is detected): SSE p90 gap 63.7 -> 33.9 ms.
+8. **Warm-up + per-request cache logging**: TTFT on a tool-bearing first request 0.738 -> 0.53 s, and `cached_tokens` made visible - which is how the "24 tok/s" mystery closed (a prefix miss costs 0.4-0.7 s inside a 3 s answer).
+9. **Cancel fixes** (in-pass abort, 1-s disconnect poll): a cancelled 28k prefill blocked the next request 24.8-26.6 s; now 0.24-0.51 s.
+
+#### Closed by measurement (do not reopen)
+Lab: 4-bit KV and K8V4 (token-exactness fails; needle 100 pct, KL 0.002-0.007), UD-Q4_K_M (-4.6 pct), E4LUT (-4 pct, sm_61), tier-order layers (-27 pct), A2 key-tiled attention (3.9 pct ceiling), Quest page bounds (**0.0009 pct** skippable), vec16 unpack (-0.3 pct), softmax load width (16 pct slower), fused sm_61 prefill kernel (needs 51.3 pct of FFMA peak; refused), dp4a int8 prefill (0.87x vs a 1.4x bar), norm/residual fusion (`IK2_FUSE` +0.2 pct; 426 launches at 5.7 us but no group over 1.0 ms), lane NVFP4 rows (bit-identical dots; lane is access-pattern bound at 14.6 GB/s a worker), lookup drafting (25.1 pct top-2 on natural traffic), warm-profile refresh (+0.11 pct), ELASTIC/DECAY off at depth (no arm >= 1.3 pct), XMP (L3-hot, 38.4 GB/s ceiling).
+Windows: lm_head vocab subset (1.0-1.6 ms, rejected), EXPC (20.6 pct fewer instructions = 0.26 ms), EXPD (experts at 202 GB/s = 45 pct of HBM; probe hits 421), AT4 on sm_86 geometry (+1.28 ms slower at 54k), routing round trip (one 99-byte copy; ceiling under bar), fp32 SGEMM (1.42x, under bar), 2-warp GEMV (noise), A0/PVSK (flash path already), HEADQ on Windows (flat), EXPB on Windows (+0.8 pct for a numeric change).
+
+#### State
+- **Lab**: `/home/lab/maya`, `lab-a2` @ `b322618f` (one records commit + the id-capture feature ahead of the fork tip `17273519`), config md5 **`beec7e2ede94d1dbc42a6e962811775c`** (23 keys, the 21 + `IK2_AT4_P=64` + `MAYA_LOG_IDS`), server up on 8095, request-id capture writing `answers/ids-<date>.jsonl`.
+- **Windows**: `C:\LLM models\project-maya`, `ik2-tuned` @ `17273519` = `fork/ik2-tuned`, config md5 `B745DBD467556E262B009AE45C0A1BE8` (15 keys), no server (clients use the lab).
+- Gates: lab canonical on `/tmp/ids-512.txt` -> payload `1c874e32e7023ab4`, NLL 2.754963, PPL 15.720465, 40k depth `e3830cb138`; Windows on `labport\gate65.txt` -> greedy `7c90ec21â€¦`, NLL 4.761659 (XGLOBAL unset). nvcc is not byte-reproducible on either box; nsys is dead on Windows.
+
+#### What is left, unpriced-in
+1. Env-only, ~1.5 h: chunk 5120/6144 at 100k, the `--drafting` lookup A/B on a long document, a fine AT4_P sweep at 100k.
+2. One build: 100k token re-attribution (the map, not a win).
+3. Weeks, lossy: dp4a int8 prefill done properly (-60 to -80 s per 100k prompt; the only order-of-magnitude item in-engine).
+4. Hardware: a 12-16 GB card in the lab lifts expert residency from 10 pct toward 25-50 pct - the largest remaining decode lever on this hardware.
