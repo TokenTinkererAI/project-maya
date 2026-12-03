@@ -233,3 +233,4 @@
 {"ts":"2026-12-03","exp":"lab-d5-profile","result":"NULL: merged natural+ik2mini+live (2,029,050 picks) vs natural = +0.11 pct shallow (23.360 -> 23.385), tier 301->302, NLL -0.0027; natural already saturates picks (3054/3072 non-zero), not enabled"}
 {"ts":"2026-12-03","exp":"lab-at4p","result":"SHIPPED e4e00d1f: IK2_AT4_P (default 0), 40k P=64 53.570 vs P=128 54.619 ms/token (-1.05 ms, NLL -0.0039); 100k neutral (+0.32 ms); cap at caller P is load-bearing (test OOM/illegal access without it)"}
 {"ts":"2026-12-03","exp":"lab-elastic-decay-depth","result":"KEEP AS-IS: 100k 66.77 control vs 67.10 E-off vs 66.77 D-off vs 67.10 both-off; prefill unchanged 415-416 s; no arm >=1.3 pct, DECAY=0 is a free -0.003 NLL"}
+{"ts":"2026-12-03","exp":"lab-at4p-enable","result":"IK2_AT4_P=64 enabled on the lab (22 env keys, md5 4e07a7f3), restart ready 25 s, env verified, /v1/models 200, chat 200; e4e00d1f + records 29aadd66 pushed to fork/ik2-tuned"}
